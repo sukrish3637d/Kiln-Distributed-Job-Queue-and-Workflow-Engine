@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  verify:
+    name: Lint, Typecheck & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv with Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen || uv sync
+
+      - name: Run ruff
+        run: uv run ruff check kiln tests migrations
+
+      - name: Run mypy
+        run: uv run mypy kiln
+
+      - name: Run pytest
+        env:
+          PYTHONASYNCIODEBUG: "1"
+        run: uv run pytest -v

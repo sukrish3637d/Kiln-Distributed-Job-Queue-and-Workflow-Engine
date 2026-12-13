@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kiln"
+version = "0.1.0"
+description = "Distributed job queue and DAG workflow engine on PostgreSQL 16"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = [
+    "alembic",
+    "argon2-cffi",
+    "asyncpg",
+    "fastapi",
+    "greenlet",
+    "orjson",
+    "pydantic",
+    "pydantic-settings",
+    "structlog",
+    "uuid6",
+    "uvicorn[standard]",
+]
+
+[dependency-groups]
+dev = [
+    "httpx",
+    "mypy",
+    "pytest",
+    "pytest-asyncio",
+    "pytest-cov",
+    "ruff",
+    "testcontainers[postgres]",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["kiln"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID", "ASYNC"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"time.sleep" = { msg = "Use asyncio.sleep instead of blocking time.sleep." }
+"requests" = { msg = "Use httpx instead of requests." }
+"psycopg" = { msg = "Use asyncpg instead of psycopg." }
+"psycopg2" = { msg = "Use asyncpg instead of psycopg2." }
+"sqlalchemy" = { msg = "Use raw SQL with asyncpg instead of sqlalchemy." }
+
+[tool.ruff.lint.per-file-ignores]
+"migrations/**" = ["TID251"]
+"tests/**" = ["TID251"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+
+[[tool.mypy.overrides]]
+module = ["asyncpg", "asyncpg.*", "uuid6", "uuid6.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
