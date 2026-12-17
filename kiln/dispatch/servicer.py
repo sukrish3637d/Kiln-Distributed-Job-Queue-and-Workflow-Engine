@@ -1,0 +1,312 @@
+import time
+from collections.abc import AsyncIterator
+from typing import Any
+from uuid import UUID
+
+import asyncpg
+import grpc
+import orjson
+import structlog
+
+from kiln.auth.hashing import verify_secret
+from kiln.auth.keys import AuthContext, Role, parse_api_key
+from kiln.config import Settings
+from kiln.queue.wakeup import WakeupBus
+from kiln.store.repo_jobs import JobRepository
+from kiln.store.repo_orgs import OrgRepository
+from kiln.store.repo_workers import WorkerRepository
+from kiln.v1 import dispatcher_pb2, dispatcher_pb2_grpc
+
+_logger = structlog.get_logger(__name__)
+_DISPATCH_ROLES: frozenset[Role] = frozenset({Role.ADMIN, Role.DEVELOPER})
+
+
+class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
+    """gRPC Dispatcher service for worker registration, claiming, heartbeats, and acks."""
+
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        wakeup: WakeupBus,
+        settings: Settings,
+    ) -> None:
+        self._settings = settings
+        self._wakeup = wakeup
+        self._org_repo = OrgRepository(pool)
+        self._job_repo = JobRepository(pool)
+        self._worker_repo = WorkerRepository(pool)
+
+    async def _authenticate(
+        self,
+        context: grpc.aio.ServicerContext,
+        allowed_roles: frozenset[Role],
+    ) -> AuthContext:
+        metadata = context.invocation_metadata() or ()
+        auth_header: str | None = None
+        for key, value in metadata:
+            if str(key).lower() == "authorization":
+                auth_header = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+                break
+
+        if auth_header is None:
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Missing Authorization metadata.")
+            raise RuntimeError("unreachable")
+
+        scheme, _, token = auth_header.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            await context.abort(
+                grpc.StatusCode.UNAUTHENTICATED,
+                "Authorization metadata must use Bearer token.",
+            )
+            raise RuntimeError("unreachable")
+
+        parsed = parse_api_key(token)
+        if parsed is None:
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid API key format.")
+            raise RuntimeError("unreachable")
+        prefix, secret = parsed
+
+        key_record = await self._org_repo.lookup_api_key_by_prefix(prefix)
+        if key_record is None or key_record.revoked_at is not None:
+            await context.abort(
+                grpc.StatusCode.UNAUTHENTICATED,
+                "Invalid or revoked API key.",
+            )
+            raise RuntimeError("unreachable")
+
+        if not await verify_secret(key_record.key_hash, secret):
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid API key.")
+            raise RuntimeError("unreachable")
+
+        if key_record.role not in allowed_roles:
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "Insufficient permissions for dispatcher operation.",
+            )
+            raise RuntimeError("unreachable")
+
+        await self._org_repo.touch_api_key_last_used(key_record.org_id, key_record.id)
+        return AuthContext(org_id=key_record.org_id, key_id=key_record.id, role=key_record.role)
+
+    async def _parse_uuid(
+        self,
+        raw_value: str,
+        field_name: str,
+        context: grpc.aio.ServicerContext,
+    ) -> UUID:
+        try:
+            return UUID(raw_value)
+        except ValueError as exc:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Invalid UUID for {field_name}.",
+            )
+            raise RuntimeError("unreachable") from exc
+
+    async def Register(
+        self,
+        request: Any,
+        context: grpc.aio.ServicerContext,
+    ) -> Any:
+        """Register a worker and return its server-assigned UUIDv7."""
+        auth = await self._authenticate(context, _DISPATCH_ROLES)
+        queues = [q for q in request.queues if q]
+        if not request.hostname or request.pid <= 0 or request.concurrency <= 0 or not queues:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "hostname, pid > 0, concurrency > 0, and non-empty queues are required.",
+            )
+            raise RuntimeError("unreachable")
+
+        worker = await self._worker_repo.register(
+            org_id=auth.org_id,
+            hostname=request.hostname,
+            pid=request.pid,
+            queues=queues,
+            concurrency=request.concurrency,
+            version=request.sdk_version or "unknown",
+        )
+        return dispatcher_pb2.RegisterResponse(
+            worker_id=str(worker.id),
+            org_id=str(worker.org_id),
+        )
+
+    async def Claim(
+        self,
+        request: Any,
+        context: grpc.aio.ServicerContext,
+    ) -> Any:
+        """Claim pending jobs immediately or long-poll via WakeupBus up to `wait_ms`."""
+        auth = await self._authenticate(context, _DISPATCH_ROLES)
+        worker_id = await self._parse_uuid(request.worker_id, "worker_id", context)
+
+        queues = [q for q in request.queues if q]
+        if not queues:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "queues must be non-empty.",
+            )
+            raise RuntimeError("unreachable")
+
+        max_jobs = 1 if request.max_jobs <= 0 else min(request.max_jobs, 100)
+        lease_s = (
+            self._settings.default_lease_s
+            if request.lease_s <= 0
+            else max(5, min(request.lease_s, 3600))
+        )
+        wait_ms = max(0, min(request.wait_ms, self._settings.claim_max_wait_ms))
+        deadline = time.monotonic() + (wait_ms / 1000.0)
+
+        jobs = await self._job_repo.claim_jobs(
+            org_id=auth.org_id,
+            queues=queues,
+            limit=max_jobs,
+            worker_id=worker_id,
+            lease_seconds=lease_s,
+        )
+        while not jobs and wait_ms > 0:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                break
+            await self._wakeup.wait_for_wake(
+                auth.org_id,
+                queues,
+                min(remaining_s, self._settings.claim_poll_interval_s),
+            )
+            jobs = await self._job_repo.claim_jobs(
+                org_id=auth.org_id,
+                queues=queues,
+                limit=max_jobs,
+                worker_id=worker_id,
+                lease_seconds=lease_s,
+            )
+
+        claimed_pb = [
+            dispatcher_pb2.ClaimedJob(
+                job_id=str(job.id),
+                attempt_id=str(job.current_attempt_id),
+                queue=job.queue,
+                payload_json=orjson.dumps(job.payload),
+                payload_meta_json=orjson.dumps(job.payload_meta),
+                attempts=job.attempts,
+                max_attempts=job.max_attempts,
+                timeout_s=job.timeout_s,
+                lease_expires_at_unix_ms=(
+                    int(job.lease_expires_at.timestamp() * 1000)
+                    if job.lease_expires_at is not None
+                    else 0
+                ),
+            )
+            for job in jobs
+        ]
+        return dispatcher_pb2.ClaimResponse(jobs=claimed_pb)
+
+    async def Heartbeat(
+        self,
+        request_iterator: AsyncIterator[Any],
+        context: grpc.aio.ServicerContext,
+    ) -> AsyncIterator[Any]:
+        """Extend job leases and touch worker liveness over a bidirectional stream."""
+        auth = await self._authenticate(context, _DISPATCH_ROLES)
+
+        async for req in request_iterator:
+            worker_id = await self._parse_uuid(req.worker_id, "worker_id", context)
+            job_id = await self._parse_uuid(req.job_id, "job_id", context)
+            attempt_id = await self._parse_uuid(req.attempt_id, "attempt_id", context)
+            lease_s = (
+                self._settings.default_lease_s
+                if req.lease_s <= 0
+                else max(5, min(req.lease_s, 3600))
+            )
+
+            hb = await self._job_repo.heartbeat(
+                org_id=auth.org_id,
+                job_id=job_id,
+                attempt_id=attempt_id,
+                worker_id=worker_id,
+                lease_s=lease_s,
+            )
+            try:
+                await self._worker_repo.touch(auth.org_id, worker_id)
+            except Exception as exc:
+                _logger.warning(
+                    "worker_touch_failed",
+                    org_id=str(auth.org_id),
+                    worker_id=str(worker_id),
+                    error=str(exc),
+                )
+
+            lease_ms = (
+                int(hb.lease_expires_at.timestamp() * 1000)
+                if hb.lease_expires_at is not None
+                else 0
+            )
+            yield dispatcher_pb2.HeartbeatResponse(
+                job_id=str(job_id),
+                attempt_id=str(attempt_id),
+                accepted=hb.accepted,
+                cancel_requested=hb.cancel_requested,
+                stale=hb.stale,
+                lease_expires_at_unix_ms=lease_ms,
+                reason=hb.reason,
+            )
+
+    async def Complete(
+        self,
+        request: Any,
+        context: grpc.aio.ServicerContext,
+    ) -> Any:
+        """Acknowledge successful completion of a fenced job attempt."""
+        auth = await self._authenticate(context, _DISPATCH_ROLES)
+        worker_id = await self._parse_uuid(request.worker_id, "worker_id", context)
+        job_id = await self._parse_uuid(request.job_id, "job_id", context)
+        attempt_id = await self._parse_uuid(request.attempt_id, "attempt_id", context)
+
+        try:
+            result = orjson.loads(request.result_json) if request.result_json else None
+        except orjson.JSONDecodeError as exc:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "result_json must be valid JSON.",
+            )
+            raise RuntimeError("unreachable") from exc
+
+        ack = await self._job_repo.complete(
+            org_id=auth.org_id,
+            job_id=job_id,
+            attempt_id=attempt_id,
+            worker_id=worker_id,
+            result=result,
+        )
+        return dispatcher_pb2.Ack(
+            accepted=ack.accepted,
+            stale=ack.stale,
+            status=ack.status,
+            reason=ack.reason,
+        )
+
+    async def Fail(
+        self,
+        request: Any,
+        context: grpc.aio.ServicerContext,
+    ) -> Any:
+        """Record failure of a fenced job attempt, rescheduling or dead-lettering it."""
+        auth = await self._authenticate(context, _DISPATCH_ROLES)
+        worker_id = await self._parse_uuid(request.worker_id, "worker_id", context)
+        job_id = await self._parse_uuid(request.job_id, "job_id", context)
+        attempt_id = await self._parse_uuid(request.attempt_id, "attempt_id", context)
+
+        ack = await self._job_repo.fail(
+            org_id=auth.org_id,
+            job_id=job_id,
+            attempt_id=attempt_id,
+            worker_id=worker_id,
+            error=request.error,
+            retryable=bool(request.retryable),
+        )
+        return dispatcher_pb2.Ack(
+            accepted=ack.accepted,
+            stale=ack.stale,
+            status=ack.status,
+            reason=ack.reason,
+        )

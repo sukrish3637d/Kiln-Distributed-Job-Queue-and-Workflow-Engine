@@ -7,6 +7,7 @@ from fastapi.responses import ORJSONResponse
 from kiln.api.errors import ProblemDetailError, problem_detail_handler
 from kiln.api.routes import health, jobs, orgs
 from kiln.config import Settings
+from kiln.queue.wakeup import WakeupBus
 from kiln.store.pool import create_pool
 
 
@@ -18,10 +19,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         application.state.settings = resolved_settings
         pool = await create_pool(resolved_settings)
+        wakeup = WakeupBus(
+            resolved_settings.redis_url,
+            poll_interval_s=resolved_settings.claim_poll_interval_s,
+        )
         application.state.pool = pool
+        application.state.wakeup = wakeup
         try:
             yield
         finally:
+            await wakeup.close()
             await pool.close()
 
     application = FastAPI(
@@ -32,6 +39,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.state.settings = resolved_settings
     application.state.pool = None
+    application.state.wakeup = None
 
     application.add_exception_handler(ProblemDetailError, problem_detail_handler)
     application.include_router(health.router)

@@ -9,6 +9,7 @@ from kiln.api.errors import ProblemDetailError
 from kiln.auth.hashing import verify_secret
 from kiln.auth.keys import AuthContext, Role, parse_api_key
 from kiln.config import Settings
+from kiln.queue.wakeup import WakeupBus
 from kiln.store.repo_jobs import JobRepository
 from kiln.store.repo_orgs import OrgRepository
 
@@ -37,6 +38,14 @@ def get_org_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> OrgReposit
 def get_job_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> JobRepository:
     """Provide a `JobRepository` bound to the active pool."""
     return JobRepository(pool)
+
+
+def get_wakeup(request: Request) -> WakeupBus | None:
+    """Retrieve the optional `WakeupBus` from FastAPI state."""
+    wakeup = getattr(request.app.state, "wakeup", None)
+    if wakeup is not None and not isinstance(wakeup, WakeupBus):
+        raise RuntimeError("Invalid wakeup bus instance on app state.")
+    return wakeup
 
 
 def require_bootstrap_token(

@@ -1,6 +1,6 @@
 COMPOSE_FILE := deploy/compose/docker-compose.yml
 
-.PHONY: install up down logs migrate migrate-check run lint test
+.PHONY: install up down logs migrate migrate-check proto run run-dispatch lint test
 
 install:
 	uv sync
@@ -22,8 +22,14 @@ migrate-check:
 	uv run alembic -c alembic.ini downgrade base
 	uv run alembic -c alembic.ini upgrade head
 
+proto:
+	uv run python -m grpc_tools.protoc -I proto --python_out=. --pyi_out=. --grpc_python_out=. proto/kiln/v1/dispatcher.proto
+
 run:
 	uv run uvicorn kiln.api.app:app --host 0.0.0.0 --port 8000 --loop auto --http httptools
+
+run-dispatch:
+	uv run python -m kiln.dispatch.server
 
 lint:
 	uv run ruff check .

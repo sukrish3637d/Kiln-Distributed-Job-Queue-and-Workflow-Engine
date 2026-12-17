@@ -14,9 +14,12 @@ dependencies = [
     "asyncpg",
     "fastapi",
     "greenlet",
+    "grpcio>=1.68.0",
     "orjson",
+    "protobuf>=5.29.0",
     "pydantic",
     "pydantic-settings",
+    "redis>=5.2.0",
     "structlog",
     "uuid6",
     "uvicorn[standard]",
@@ -24,6 +27,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "grpcio-tools>=1.68.0",
     "httpx",
     "mypy",
     "pytest",
@@ -39,6 +43,7 @@ packages = ["kiln"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = ["kiln/v1"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "TID", "ASYNC"]
@@ -57,10 +62,26 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID", "ASYNC"]
 [tool.mypy]
 strict = true
 python_version = "3.12"
+exclude = ["kiln/v1/"]
 
 [[tool.mypy.overrides]]
-module = ["asyncpg", "asyncpg.*", "uuid6", "uuid6.*"]
+module = [
+    "asyncpg",
+    "asyncpg.*",
+    "uuid6",
+    "uuid6.*",
+    "grpc",
+    "grpc.*",
+    "google.protobuf",
+    "google.protobuf.*",
+    "kiln.v1",
+    "kiln.v1.*",
+]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["kiln.v1", "kiln.v1.*"]
+ignore_errors = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

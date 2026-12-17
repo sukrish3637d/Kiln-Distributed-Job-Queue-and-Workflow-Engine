@@ -17,3 +17,11 @@ class Settings(BaseSettings):
     db_pool_max: int = 16
     db_statement_cache_size: int = 1024
     max_payload_bytes: int = 262144
+
+    grpc_host: str = "0.0.0.0"
+    grpc_port: int = 50051
+    default_lease_s: int = 30
+    claim_poll_interval_s: float = 1.0
+    claim_max_wait_ms: int = 30000
+    reaper_interval_s: float = 5.0
+    reaper_batch_size: int = 1000

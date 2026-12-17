@@ -5,11 +5,13 @@ import asyncpg
 import orjson
 from fastapi import APIRouter, Depends, status
 
-from kiln.api.deps import get_job_repo, get_settings, require_roles
+from kiln.api.deps import get_job_repo, get_settings, get_wakeup, require_roles
 from kiln.api.errors import ProblemDetailError
 from kiln.api.schemas import ClaimJobsRequest, ClaimJobsResponse, EnqueueJobRequest
 from kiln.auth.keys import AuthContext, Role
 from kiln.config import Settings
+from kiln.queue.state import JobStatus
+from kiln.queue.wakeup import WakeupBus
 from kiln.store.repo_jobs import JobRecord, JobRepository
 
 router = APIRouter(tags=["jobs"])
@@ -25,6 +27,7 @@ async def enqueue_job(
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN, Role.DEVELOPER))],
     settings: Annotated[Settings, Depends(get_settings)],
     job_repo: Annotated[JobRepository, Depends(get_job_repo)],
+    wakeup: Annotated[WakeupBus | None, Depends(get_wakeup)],
 ) -> JobRecord:
     """Enqueue a new job in the caller's organization."""
     payload_bytes = len(orjson.dumps(body.payload))
@@ -39,7 +42,7 @@ async def enqueue_job(
         )
 
     try:
-        return await job_repo.enqueue_job(
+        job = await job_repo.enqueue_job(
             org_id=auth.org_id,
             queue=body.queue,
             payload=body.payload,
@@ -56,6 +59,10 @@ async def enqueue_job(
             title="Conflict",
             detail="A job with the given idempotency_key already exists.",
         ) from exc
+
+    if wakeup is not None and job.status == JobStatus.PENDING:
+        await wakeup.publish(auth.org_id, job.queue)
+    return job
 
 
 @router.get(
