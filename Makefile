@@ -1,6 +1,6 @@
 COMPOSE_FILE := deploy/compose/docker-compose.yml
 
-.PHONY: install up down logs migrate migrate-check proto run run-dispatch lint test
+.PHONY: install up down logs migrate migrate-check proto run run-dispatch run-scheduler lint test
 
 install:
 	uv sync
@@ -31,9 +31,12 @@ run:
 run-dispatch:
 	uv run python -m kiln.dispatch.server
 
+run-scheduler:
+	uv run python -m kiln.scheduler.runner
+
 lint:
 	uv run ruff check .
-	uv run mypy kiln
+	uv run mypy kiln sdk/kiln_sdk
 
 test:
 	uv run pytest -v

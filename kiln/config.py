@@ -25,3 +25,5 @@ class Settings(BaseSettings):
     claim_max_wait_ms: int = 30000
     reaper_interval_s: float = 5.0
     reaper_batch_size: int = 1000
+    promote_interval_s: float = 1.0
+    promote_batch_size: int = 1000
