@@ -36,7 +36,7 @@ class SchedulerRunner:
     def __init__(
         self,
         pool: asyncpg.Pool,
-        wakeup: WakeupBus,
+        wakeup: WakeupBus | None,
         settings: Settings,
     ) -> None:
         self._pool = pool

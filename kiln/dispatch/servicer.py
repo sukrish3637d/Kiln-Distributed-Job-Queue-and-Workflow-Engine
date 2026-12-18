@@ -1,3 +1,4 @@
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -27,7 +28,7 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
     def __init__(
         self,
         pool: asyncpg.Pool,
-        wakeup: WakeupBus,
+        wakeup: WakeupBus | None,
         settings: Settings,
     ) -> None:
         self._settings = settings
@@ -168,11 +169,11 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0:
                 break
-            await self._wakeup.wait_for_wake(
-                auth.org_id,
-                queues,
-                min(remaining_s, self._settings.claim_poll_interval_s),
-            )
+            wait_interval = min(remaining_s, self._settings.claim_poll_interval_s)
+            if self._wakeup is not None:
+                await self._wakeup.wait_for_wake(auth.org_id, queues, wait_interval)
+            else:
+                await asyncio.sleep(wait_interval)
             jobs = await self._job_repo.claim_jobs(
                 org_id=auth.org_id,
                 queues=queues,

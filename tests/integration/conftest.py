@@ -1,19 +1,12 @@
 import asyncio
 import logging
-import os
-from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
-from alembic import command
-from alembic.config import Config
-from testcontainers.postgres import PostgresContainer
 
 from kiln.api.app import create_app
 from kiln.config import Settings
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class _SlowCallbackCapture(logging.Handler):
@@ -53,31 +46,7 @@ async def enforce_nonblocking_event_loop() -> AsyncIterator[None]:
         loop.set_debug(previous_debug)
 
     if capture.messages:
-        pytest.fail(
-            "Asyncio event loop blocked for >100 ms: " + "; ".join(capture.messages)
-        )
-
-
-@pytest.fixture(scope="session")
-def postgres_url() -> Iterator[str]:
-    """Start a session-scoped PostgreSQL 16 container and apply Alembic migrations."""
-    with PostgresContainer("postgres:16-alpine", driver=None) as container:
-        db_url = container.get_connection_url(driver=None)
-        previous_url = os.environ.get("KILN_DATABASE_URL")
-        os.environ["KILN_DATABASE_URL"] = db_url
-        try:
-            alembic_cfg = Config(str(_REPO_ROOT / "alembic.ini"))
-            alembic_cfg.set_main_option(
-                "script_location",
-                str(_REPO_ROOT / "migrations" / "alembic"),
-            )
-            command.upgrade(alembic_cfg, "head")
-        finally:
-            if previous_url is None:
-                os.environ.pop("KILN_DATABASE_URL", None)
-            else:
-                os.environ["KILN_DATABASE_URL"] = previous_url
-        yield db_url
+        pytest.fail("Asyncio event loop blocked for >100 ms: " + "; ".join(capture.messages))
 
 
 @pytest.fixture

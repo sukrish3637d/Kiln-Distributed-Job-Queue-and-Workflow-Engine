@@ -15,19 +15,36 @@ from kiln.v1 import dispatcher_pb2_grpc
 _logger = structlog.get_logger(__name__)
 
 
-def create_grpc_server(
+def bind_grpc_server(
     pool: asyncpg.Pool,
-    wakeup: WakeupBus,
+    wakeup: WakeupBus | None,
     settings: Settings,
-) -> grpc.aio.Server:
-    """Create and bind the async gRPC Dispatcher server."""
+    *,
+    host: str | None = None,
+    port: int | None = None,
+) -> tuple[grpc.aio.Server, int]:
+    """Create and bind the async gRPC Dispatcher server, returning `(server, bound_port)`."""
     server = grpc.aio.server()
     servicer = DispatcherServicer(pool=pool, wakeup=wakeup, settings=settings)
     dispatcher_pb2_grpc.add_DispatcherServicer_to_server(  # type: ignore[no-untyped-call]
         servicer,
         server,
     )
-    server.add_insecure_port(f"{settings.grpc_host}:{settings.grpc_port}")
+    bind_host = host if host is not None else settings.grpc_host
+    bind_port = port if port is not None else settings.grpc_port
+    bound_port: int = server.add_insecure_port(f"{bind_host}:{bind_port}")
+    if bound_port == 0:
+        raise RuntimeError(f"Failed to bind gRPC server on {bind_host}:{bind_port}.")
+    return server, bound_port
+
+
+def create_grpc_server(
+    pool: asyncpg.Pool,
+    wakeup: WakeupBus | None,
+    settings: Settings,
+) -> grpc.aio.Server:
+    """Create and bind the async gRPC Dispatcher server."""
+    server, _ = bind_grpc_server(pool, wakeup, settings)
     return server
 
 

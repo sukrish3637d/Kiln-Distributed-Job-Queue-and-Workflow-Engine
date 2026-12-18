@@ -25,10 +25,10 @@ jobs:
         run: uv sync --frozen || uv sync
 
       - name: Run ruff
-        run: uv run ruff check kiln tests migrations
+        run: uv run ruff check .
 
       - name: Run mypy
-        run: uv run mypy kiln
+        run: uv run mypy kiln sdk/kiln_sdk
 
       - name: Run pytest
         env:
