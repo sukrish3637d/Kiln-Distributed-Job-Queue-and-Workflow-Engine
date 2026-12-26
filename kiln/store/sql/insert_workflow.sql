@@ -1,0 +1,29 @@
+INSERT INTO workflows (
+    id,
+    org_id,
+    name,
+    status,
+    definition,
+    total_steps,
+    needs_advance
+)
+VALUES (
+    $1,
+    $2,
+    $3,
+    $4,
+    $5::jsonb,
+    $6,
+    FALSE
+)
+RETURNING
+    id,
+    org_id,
+    name,
+    status,
+    definition,
+    total_steps,
+    needs_advance,
+    created_at,
+    updated_at,
+    finished_at;

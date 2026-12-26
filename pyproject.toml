@@ -12,6 +12,7 @@ dependencies = [
     "alembic",
     "argon2-cffi",
     "asyncpg",
+    "croniter>=5.0.0",
     "fastapi",
     "greenlet",
     "grpcio>=1.68.0",
@@ -23,6 +24,7 @@ dependencies = [
     "redis>=5.2.0",
     "structlog",
     "typer>=0.15.0",
+    "tzdata>=2024.2",
     "uuid6",
     "uvicorn[standard]",
 ]
@@ -82,6 +84,8 @@ module = [
     "google.protobuf.*",
     "kiln.v1",
     "kiln.v1.*",
+    "croniter",
+    "croniter.*",
 ]
 ignore_missing_imports = true
 

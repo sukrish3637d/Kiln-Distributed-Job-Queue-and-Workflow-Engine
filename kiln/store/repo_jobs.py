@@ -4,10 +4,11 @@ from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from kiln.queue.retry import compute_backoff_s, resolve_retry_params
 from kiln.queue.state import JobStatus, assert_transition, new_uuid7
+from kiln.workflow.advance import on_workflow_job_terminal
 
 _SQL_DIR = Path(__file__).resolve().parent / "sql"
 _ENQUEUE_JOB_SQL = (_SQL_DIR / "enqueue_job.sql").read_text(encoding="utf-8")
@@ -16,6 +17,10 @@ _GET_JOB_BY_IDEM_SQL = (_SQL_DIR / "get_job_by_idempotency_key.sql").read_text(e
 _GET_JOB_ATTEMPTS_SQL = (_SQL_DIR / "get_job_attempts.sql").read_text(encoding="utf-8")
 _LIST_JOBS_SQL = (_SQL_DIR / "list_jobs.sql").read_text(encoding="utf-8")
 _CLAIM_JOBS_SQL = (_SQL_DIR / "claim_jobs.sql").read_text(encoding="utf-8")
+_CLAIM_JOBS_AGED_SQL = (_SQL_DIR / "claim_jobs_aged.sql").read_text(encoding="utf-8")
+_MARK_WORKFLOW_STEP_RUNNING_SQL = (_SQL_DIR / "mark_workflow_step_running.sql").read_text(
+    encoding="utf-8"
+)
 _INSERT_JOB_ATTEMPT_SQL = (_SQL_DIR / "insert_job_attempt.sql").read_text(encoding="utf-8")
 _HEARTBEAT_JOB_SQL = (_SQL_DIR / "heartbeat_job.sql").read_text(encoding="utf-8")
 _COMPLETE_JOB_SQL = (_SQL_DIR / "complete_job.sql").read_text(encoding="utf-8")
@@ -137,6 +142,7 @@ class AckResult(BaseModel):
     status: str = ""
     reason: str = ""
     queue: str | None = None
+    wake_targets: list[tuple[UUID, str]] = Field(default_factory=list)
 
 
 class JobRepository:
@@ -281,11 +287,44 @@ class JobRepository:
         limit: int,
         worker_id: UUID,
         lease_seconds: int,
+        priority_aging_minutes: float = 0.0,
     ) -> list[JobRecord]:
         """Claim up to `limit` pending jobs respecting queue pause and concurrency policies."""
         unique_queues = sorted(set(queues))
         if not unique_queues or limit <= 0:
             return []
+
+        use_aging = priority_aging_minutes > 0.0
+        claim_sql = _CLAIM_JOBS_AGED_SQL if use_aging else _CLAIM_JOBS_SQL
+
+        async def _fetch_claim_batch(
+            conn: asyncpg.Connection,
+            target_queues: list[str],
+            batch_limit: int,
+        ) -> list[JobRecord]:
+            attempt_ids = [new_uuid7() for _ in range(batch_limit)]
+            if use_aging:
+                rows = await conn.fetch(
+                    claim_sql,
+                    org_id,
+                    target_queues,
+                    batch_limit,
+                    worker_id,
+                    attempt_ids,
+                    lease_seconds,
+                    priority_aging_minutes,
+                )
+            else:
+                rows = await conn.fetch(
+                    claim_sql,
+                    org_id,
+                    target_queues,
+                    batch_limit,
+                    worker_id,
+                    attempt_ids,
+                    lease_seconds,
+                )
+            return [JobRecord.model_validate(dict(row)) for row in rows]
 
         async with self._pool.acquire() as conn, conn.transaction():
             policy_rows = await conn.fetch(_GET_QUEUE_POLICIES_SQL, org_id, unique_queues)
@@ -295,17 +334,7 @@ class JobRepository:
 
             claimed_jobs: list[JobRecord] = []
             if not has_active_policy:
-                attempt_ids = [new_uuid7() for _ in range(limit)]
-                rows = await conn.fetch(
-                    _CLAIM_JOBS_SQL,
-                    org_id,
-                    unique_queues,
-                    limit,
-                    worker_id,
-                    attempt_ids,
-                    lease_seconds,
-                )
-                claimed_jobs = [JobRecord.model_validate(dict(row)) for row in rows]
+                claimed_jobs = await _fetch_claim_batch(conn, unique_queues, limit)
             else:
                 policy_map = {str(row["name"]): row for row in policy_rows}
                 remaining = limit
@@ -337,17 +366,7 @@ class JobRepository:
                                         continue
                                     q_limit = min(remaining, allowed)
 
-                    attempt_ids = [new_uuid7() for _ in range(q_limit)]
-                    rows = await conn.fetch(
-                        _CLAIM_JOBS_SQL,
-                        org_id,
-                        [qname],
-                        q_limit,
-                        worker_id,
-                        attempt_ids,
-                        lease_seconds,
-                    )
-                    q_jobs = [JobRecord.model_validate(dict(row)) for row in rows]
+                    q_jobs = await _fetch_claim_batch(conn, [qname], q_limit)
                     claimed_jobs.extend(q_jobs)
                     remaining -= len(q_jobs)
 
@@ -357,6 +376,9 @@ class JobRepository:
                     (job.current_attempt_id, org_id, job.id, worker_id) for job in claimed_jobs
                 ]
                 await conn.executemany(_INSERT_JOB_ATTEMPT_SQL, attempt_rows)
+                wf_rows = [(org_id, job.id) for job in claimed_jobs if job.workflow_id is not None]
+                if wf_rows:
+                    await conn.executemany(_MARK_WORKFLOW_STEP_RUNNING_SQL, wf_rows)
 
         return claimed_jobs
 
@@ -428,10 +450,21 @@ class JobRepository:
                     "succeeded",
                     None,
                 )
+                wake_targets: list[tuple[UUID, str]] = []
+                workflow_id: UUID | None = row["workflow_id"]
+                if workflow_id is not None:
+                    wake_targets = await on_workflow_job_terminal(
+                        conn,
+                        org_id=org_id,
+                        job_id=job_id,
+                        workflow_id=workflow_id,
+                        step_status="succeeded",
+                    )
                 return AckResult(
                     accepted=True,
                     stale=False,
                     status=target_status.value,
+                    wake_targets=wake_targets,
                 )
 
             status_row = await conn.fetchrow(_GET_JOB_STATUS_SQL, org_id, job_id)
@@ -526,15 +559,26 @@ class JobRepository:
                 outcome,
                 error,
             )
+            wake_targets: list[tuple[UUID, str]] = []
             if target_status == JobStatus.DEAD:
                 reason = error if error else "max attempts exceeded"
                 await conn.execute(_INSERT_DEAD_LETTER_SQL, job_id, org_id, queue_name, reason)
+                workflow_id: UUID | None = row["workflow_id"]
+                if workflow_id is not None:
+                    wake_targets = await on_workflow_job_terminal(
+                        conn,
+                        org_id=org_id,
+                        job_id=job_id,
+                        workflow_id=workflow_id,
+                        step_status="failed",
+                    )
 
         return AckResult(
             accepted=True,
             stale=False,
             status=target_status.value,
             queue=queue_name,
+            wake_targets=wake_targets,
         )
 
     async def cancel_job(self, org_id: UUID, job_id: UUID) -> CancelJobResult:
@@ -595,10 +639,21 @@ class JobRepository:
                     "cancelled",
                     reason,
                 )
+                wake_targets: list[tuple[UUID, str]] = []
+                workflow_id: UUID | None = row["workflow_id"]
+                if workflow_id is not None:
+                    wake_targets = await on_workflow_job_terminal(
+                        conn,
+                        org_id=org_id,
+                        job_id=job_id,
+                        workflow_id=workflow_id,
+                        step_status="cancelled",
+                    )
                 return AckResult(
                     accepted=True,
                     stale=False,
                     status=target_status.value,
+                    wake_targets=wake_targets,
                 )
 
             status_row = await conn.fetchrow(_GET_JOB_STATUS_SQL, org_id, job_id)

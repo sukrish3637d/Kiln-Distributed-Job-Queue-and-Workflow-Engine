@@ -8,7 +8,8 @@ WITH picked AS (
         attempts,
         max_attempts,
         retry_base_s AS job_base_s,
-        retry_cap_s AS job_cap_s
+        retry_cap_s AS job_cap_s,
+        workflow_id
     FROM jobs
     WHERE status = 'running'
       AND lease_expires_at < now()
@@ -52,4 +53,5 @@ RETURNING
     p.job_base_s,
     p.job_cap_s,
     q.retry_base_s AS queue_base_s,
-    q.retry_cap_s AS queue_cap_s;
+    q.retry_cap_s AS queue_cap_s,
+    p.workflow_id;

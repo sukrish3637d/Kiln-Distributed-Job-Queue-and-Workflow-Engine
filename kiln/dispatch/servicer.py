@@ -164,6 +164,7 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
             limit=max_jobs,
             worker_id=worker_id,
             lease_seconds=lease_s,
+            priority_aging_minutes=self._settings.priority_aging_minutes,
         )
         while not jobs and wait_ms > 0:
             remaining_s = deadline - time.monotonic()
@@ -180,6 +181,7 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
                 limit=max_jobs,
                 worker_id=worker_id,
                 lease_seconds=lease_s,
+                priority_aging_minutes=self._settings.priority_aging_minutes,
             )
 
         claimed_pb = [
@@ -252,6 +254,12 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
                 reason=hb.reason,
             )
 
+    async def _publish_wake_targets(self, wake_targets: list[tuple[UUID, str]]) -> None:
+        if self._wakeup is None or not wake_targets:
+            return
+        for org_id, queue in dict.fromkeys(wake_targets):
+            await self._wakeup.publish(org_id, queue)
+
     async def Complete(
         self,
         request: Any,
@@ -279,6 +287,7 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
             worker_id=worker_id,
             result=result,
         )
+        await self._publish_wake_targets(ack.wake_targets)
         return dispatcher_pb2.Ack(
             accepted=ack.accepted,
             stale=ack.stale,
@@ -309,6 +318,7 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
             retryable=bool(request.retryable),
             retry_after_s=retry_after_s,
         )
+        await self._publish_wake_targets(ack.wake_targets)
         return dispatcher_pb2.Ack(
             accepted=ack.accepted,
             stale=ack.stale,
@@ -334,6 +344,7 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
             worker_id=worker_id,
             reason=request.reason or "cancel_requested",
         )
+        await self._publish_wake_targets(ack.wake_targets)
         return dispatcher_pb2.Ack(
             accepted=ack.accepted,
             stale=ack.stale,

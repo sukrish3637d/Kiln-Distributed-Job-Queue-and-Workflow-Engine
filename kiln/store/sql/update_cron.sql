@@ -1,0 +1,36 @@
+UPDATE cron_jobs
+SET
+    name = $3,
+    queue = $4,
+    cron_expr = $5,
+    timezone = $6,
+    payload = $7::jsonb,
+    priority = $8,
+    max_attempts = $9,
+    timeout_s = $10,
+    retry_base_s = $11::double precision,
+    retry_cap_s = $12::double precision,
+    enabled = $13,
+    misfire_policy = $14,
+    next_run_at = $15::timestamptz,
+    updated_at = now()
+WHERE org_id = $1 AND id = $2
+RETURNING
+    id,
+    org_id,
+    name,
+    queue,
+    cron_expr,
+    timezone,
+    payload,
+    priority,
+    max_attempts,
+    timeout_s,
+    retry_base_s,
+    retry_cap_s,
+    enabled,
+    misfire_policy,
+    next_run_at,
+    last_run_at,
+    created_at,
+    updated_at;

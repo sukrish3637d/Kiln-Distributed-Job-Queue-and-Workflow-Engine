@@ -116,6 +116,8 @@ class Client:
 
     @staticmethod
     def _json(response: httpx.Response) -> Any:
+        if response.status_code == 204 or not response.content:
+            return None
         return orjson.loads(response.content)
 
     async def enqueue(
@@ -334,3 +336,164 @@ class Client:
         if not isinstance(data, list):
             raise ValueError("Unexpected response format from GET /v1/workers.")
         return [dict(item) for item in data]
+
+    async def submit_workflow(self, definition: dict[str, Any]) -> dict[str, Any]:
+        """Submit a DAG workflow definition."""
+        resp = await self._request("POST", "/v1/workflows", json_body=definition)
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected response format from POST /v1/workflows.")
+        return data
+
+    async def get_workflow(self, workflow_id: str | UUID) -> dict[str, Any]:
+        """Fetch a workflow and all its step states."""
+        resp = await self._request("GET", f"/v1/workflows/{workflow_id}")
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected response format from GET /v1/workflows/{workflow_id}.")
+        return data
+
+    async def list_workflows(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """List workflows with optional status filtering and cursor pagination."""
+        params: dict[str, Any] = {"limit": limit}
+        if status is not None:
+            params["status"] = status
+        if cursor is not None:
+            params["cursor"] = cursor
+
+        resp = await self._request("GET", "/v1/workflows", params=params)
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected response format from GET /v1/workflows.")
+        return data
+
+    async def cancel_workflow(self, workflow_id: str | UUID) -> dict[str, Any]:
+        """Cancel an active workflow and all queued/running steps."""
+        resp = await self._request("POST", f"/v1/workflows/{workflow_id}:cancel")
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError(
+                "Unexpected response format from POST /v1/workflows/{workflow_id}:cancel."
+            )
+        return data
+
+    async def create_cron(
+        self,
+        name: str,
+        queue: str,
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        payload: dict[str, Any] | None = None,
+        priority: int = 5,
+        max_attempts: int = 3,
+        timeout_s: int = 300,
+        retry_base_s: float | None = None,
+        retry_cap_s: float | None = None,
+        enabled: bool = True,
+        misfire_policy: str = "fire_once",
+    ) -> dict[str, Any]:
+        """Create a scheduled cron job."""
+        body: dict[str, Any] = {
+            "name": name,
+            "queue": queue,
+            "cron_expr": cron_expr,
+            "timezone": timezone,
+            "payload": payload if payload is not None else {},
+            "priority": priority,
+            "max_attempts": max_attempts,
+            "timeout_s": timeout_s,
+            "enabled": enabled,
+            "misfire_policy": misfire_policy,
+        }
+        if retry_base_s is not None:
+            body["retry_base_s"] = retry_base_s
+        if retry_cap_s is not None:
+            body["retry_cap_s"] = retry_cap_s
+
+        resp = await self._request("POST", "/v1/crons", json_body=body)
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected response format from POST /v1/crons.")
+        return data
+
+    async def get_cron(self, cron_id: str | UUID) -> dict[str, Any]:
+        """Fetch a single cron schedule."""
+        resp = await self._request("GET", f"/v1/crons/{cron_id}")
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected response format from GET /v1/crons/{cron_id}.")
+        return data
+
+    async def list_crons(
+        self,
+        *,
+        enabled: bool | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """List cron schedules with optional enabled filter and cursor pagination."""
+        params: dict[str, Any] = {"limit": limit}
+        if enabled is not None:
+            params["enabled"] = enabled
+        if cursor is not None:
+            params["cursor"] = cursor
+
+        resp = await self._request("GET", "/v1/crons", params=params)
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected response format from GET /v1/crons.")
+        return data
+
+    async def update_cron(
+        self,
+        cron_id: str | UUID,
+        *,
+        name: str | _UnsetType = _UNSET,
+        queue: str | _UnsetType = _UNSET,
+        cron_expr: str | _UnsetType = _UNSET,
+        timezone: str | _UnsetType = _UNSET,
+        payload: dict[str, Any] | _UnsetType = _UNSET,
+        priority: int | _UnsetType = _UNSET,
+        max_attempts: int | _UnsetType = _UNSET,
+        timeout_s: int | _UnsetType = _UNSET,
+        retry_base_s: float | None | _UnsetType = _UNSET,
+        retry_cap_s: float | None | _UnsetType = _UNSET,
+        enabled: bool | _UnsetType = _UNSET,
+        misfire_policy: str | _UnsetType = _UNSET,
+    ) -> dict[str, Any]:
+        """Update cron fields; passing `None` for nullable fields clears them."""
+        body: dict[str, Any] = {}
+        fields: tuple[tuple[str, Any], ...] = (
+            ("name", name),
+            ("queue", queue),
+            ("cron_expr", cron_expr),
+            ("timezone", timezone),
+            ("payload", payload),
+            ("priority", priority),
+            ("max_attempts", max_attempts),
+            ("timeout_s", timeout_s),
+            ("retry_base_s", retry_base_s),
+            ("retry_cap_s", retry_cap_s),
+            ("enabled", enabled),
+            ("misfire_policy", misfire_policy),
+        )
+        for key, value in fields:
+            if not isinstance(value, _UnsetType):
+                body[key] = value
+
+        resp = await self._request("PATCH", f"/v1/crons/{cron_id}", json_body=body)
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected response format from PATCH /v1/crons/{cron_id}.")
+        return data
+
+    async def delete_cron(self, cron_id: str | UUID) -> None:
+        """Delete a cron schedule."""
+        await self._request("DELETE", f"/v1/crons/{cron_id}")

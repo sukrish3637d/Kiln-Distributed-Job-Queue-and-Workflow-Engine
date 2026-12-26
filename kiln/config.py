@@ -27,3 +27,13 @@ class Settings(BaseSettings):
     reaper_batch_size: int = 1000
     promote_interval_s: float = 1.0
     promote_batch_size: int = 1000
+    priority_aging_minutes: float = 0.0
+    cron_interval_s: float = 1.0
+    cron_batch_size: int = 100
+    dag_advance_interval_s: float = 0.5
+    dag_advance_batch_size: int = 50
+    leader_lock_key: str = "kiln-scheduler"
+    leader_retry_interval_s: float = 2.0
+    idem_cleanup_interval_s: float = 3600.0
+    idem_retention_days: int = 7
+    idem_cleanup_batch_size: int = 1000

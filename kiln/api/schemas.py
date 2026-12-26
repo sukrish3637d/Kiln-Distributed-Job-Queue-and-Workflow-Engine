@@ -1,15 +1,17 @@
 import math
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
 from kiln.queue.state import JobStatus
+from kiln.store.repo_crons import CronRecord
 from kiln.store.repo_jobs import DeadLetterRecord, JobAttemptRecord, JobRecord
 from kiln.store.repo_orgs import OrgRecord
 from kiln.store.repo_queues import QueueRecord, QueueStats
 from kiln.store.repo_workers import WorkerRecord
+from kiln.store.repo_workflows import WorkflowRecord, WorkflowStepRecord
 
 
 class CreateOrgRequest(BaseModel):
@@ -348,3 +350,212 @@ class WorkerResponse(BaseModel):
             version=record.version,
             created_at=record.created_at,
         )
+
+
+WorkflowStatus = Literal["pending", "running", "succeeded", "failed", "cancelled"]
+WorkflowStepStatus = Literal[
+    "blocked", "pending", "running", "succeeded", "failed", "skipped", "cancelled"
+]
+MisfirePolicy = Literal["fire_once", "skip"]
+
+
+class WorkflowStepResponse(BaseModel):
+    """API representation of a DAG workflow step."""
+
+    step_key: str
+    job_id: UUID | None = None
+    queue: str
+    depends_on: list[str]
+    continue_on_failure: bool
+    condition: dict[str, Any] | None = None
+    status: WorkflowStepStatus
+
+    @classmethod
+    def from_record(cls, record: WorkflowStepRecord) -> "WorkflowStepResponse":
+        return cls(
+            step_key=record.step_key,
+            job_id=record.job_id,
+            queue=record.queue,
+            depends_on=record.depends_on,
+            continue_on_failure=record.continue_on_failure,
+            condition=record.condition,
+            status=record.status,
+        )
+
+
+class WorkflowResponse(BaseModel):
+    """API representation of a DAG workflow."""
+
+    id: UUID
+    name: str
+    status: WorkflowStatus
+    total_steps: int
+    needs_advance: bool
+    definition: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None = None
+    steps: list[WorkflowStepResponse] | None = None
+
+    @classmethod
+    def from_record(
+        cls,
+        record: WorkflowRecord,
+        *,
+        steps: list[WorkflowStepRecord] | None = None,
+    ) -> "WorkflowResponse":
+        step_items = (
+            [WorkflowStepResponse.from_record(item) for item in steps]
+            if steps is not None
+            else None
+        )
+        return cls(
+            id=record.id,
+            name=record.name,
+            status=record.status,
+            total_steps=record.total_steps,
+            needs_advance=record.needs_advance,
+            definition=record.definition,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            finished_at=record.finished_at,
+            steps=step_items,
+        )
+
+
+class WorkflowListResponse(BaseModel):
+    """Paginated list of workflows."""
+
+    items: list[WorkflowResponse]
+    next_cursor: str | None = None
+
+
+class CronCreateRequest(BaseModel):
+    """Request payload for creating a scheduled cron job."""
+
+    name: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$")
+    queue: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$")
+    cron_expr: str = Field(min_length=1, max_length=128)
+    timezone: str = Field(default="UTC", min_length=1, max_length=128)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    priority: int = Field(default=5, ge=0, le=9)
+    max_attempts: int = Field(default=3, ge=1, le=50)
+    timeout_s: int = Field(default=300, ge=1, le=86400)
+    retry_base_s: float | None = Field(default=None, gt=0)
+    retry_cap_s: float | None = Field(default=None, gt=0)
+    enabled: bool = True
+    misfire_policy: MisfirePolicy = "fire_once"
+
+    @field_validator("name", "queue", mode="before")
+    @classmethod
+    def _strip_identifiers(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _validate_retry_bounds(self) -> "CronCreateRequest":
+        for fname, val in (
+            ("retry_base_s", self.retry_base_s),
+            ("retry_cap_s", self.retry_cap_s),
+        ):
+            if val is not None and not math.isfinite(val):
+                raise ValueError(f"{fname} must be finite.")
+        if (
+            self.retry_base_s is not None
+            and self.retry_cap_s is not None
+            and self.retry_cap_s < self.retry_base_s
+        ):
+            raise ValueError("retry_cap_s must be >= retry_base_s.")
+        return self
+
+
+class CronUpdateRequest(BaseModel):
+    """Request payload for updating a scheduled cron job."""
+
+    name: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$"
+    )
+    queue: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$"
+    )
+    cron_expr: str | None = Field(default=None, min_length=1, max_length=128)
+    timezone: str | None = Field(default=None, min_length=1, max_length=128)
+    payload: dict[str, Any] | None = None
+    priority: int | None = Field(default=None, ge=0, le=9)
+    max_attempts: int | None = Field(default=None, ge=1, le=50)
+    timeout_s: int | None = Field(default=None, ge=1, le=86400)
+    retry_base_s: float | None = Field(default=None, gt=0)
+    retry_cap_s: float | None = Field(default=None, gt=0)
+    enabled: bool | None = None
+    misfire_policy: MisfirePolicy | None = None
+
+    @field_validator("name", "queue", mode="before")
+    @classmethod
+    def _strip_identifiers(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _validate_retry_bounds(self) -> "CronUpdateRequest":
+        for fname, val in (
+            ("retry_base_s", self.retry_base_s),
+            ("retry_cap_s", self.retry_cap_s),
+        ):
+            if val is not None and not math.isfinite(val):
+                raise ValueError(f"{fname} must be finite.")
+        if (
+            self.retry_base_s is not None
+            and self.retry_cap_s is not None
+            and self.retry_cap_s < self.retry_base_s
+        ):
+            raise ValueError("retry_cap_s must be >= retry_base_s.")
+        return self
+
+
+class CronResponse(BaseModel):
+    """API representation of a scheduled cron job."""
+
+    id: UUID
+    name: str
+    queue: str
+    cron_expr: str
+    timezone: str
+    payload: dict[str, Any]
+    priority: int
+    max_attempts: int
+    timeout_s: int
+    retry_base_s: float | None = None
+    retry_cap_s: float | None = None
+    enabled: bool
+    misfire_policy: MisfirePolicy
+    next_run_at: datetime
+    last_run_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_record(cls, record: CronRecord) -> "CronResponse":
+        return cls(
+            id=record.id,
+            name=record.name,
+            queue=record.queue,
+            cron_expr=record.cron_expr,
+            timezone=record.timezone,
+            payload=record.payload,
+            priority=record.priority,
+            max_attempts=record.max_attempts,
+            timeout_s=record.timeout_s,
+            retry_base_s=record.retry_base_s,
+            retry_cap_s=record.retry_cap_s,
+            enabled=record.enabled,
+            misfire_policy=record.misfire_policy,
+            next_run_at=record.next_run_at,
+            last_run_at=record.last_run_at,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+        )
+
+
+class CronListResponse(BaseModel):
+    """Paginated list of cron schedules."""
+
+    items: list[CronResponse]
+    next_cursor: str | None = None

@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse
 
 from kiln.api.errors import ProblemDetailError, problem_detail_handler
-from kiln.api.routes import dlq, health, jobs, orgs, queues, workers
+from kiln.api.routes import crons, dlq, health, jobs, orgs, queues, workers, workflows
 from kiln.config import Settings
 from kiln.queue.wakeup import WakeupBus
 from kiln.store.pool import create_pool
@@ -48,6 +48,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(queues.router)
     application.include_router(dlq.router)
     application.include_router(workers.router)
+    application.include_router(workflows.router)
+    application.include_router(crons.router)
     return application
 
 

@@ -10,10 +10,12 @@ from kiln.auth.hashing import verify_secret
 from kiln.auth.keys import AuthContext, Role, parse_api_key
 from kiln.config import Settings
 from kiln.queue.wakeup import WakeupBus
+from kiln.store.repo_crons import CronRepository
 from kiln.store.repo_jobs import JobRepository
 from kiln.store.repo_orgs import OrgRepository
 from kiln.store.repo_queues import QueueRepository
 from kiln.store.repo_workers import WorkerRepository
+from kiln.store.repo_workflows import WorkflowRepository
 
 
 def get_settings(request: Request) -> Settings:
@@ -50,6 +52,16 @@ def get_queue_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> QueueRep
 def get_worker_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> WorkerRepository:
     """Provide a `WorkerRepository` bound to the active pool."""
     return WorkerRepository(pool)
+
+
+def get_workflow_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> WorkflowRepository:
+    """Provide a `WorkflowRepository` bound to the active pool."""
+    return WorkflowRepository(pool)
+
+
+def get_cron_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> CronRepository:
+    """Provide a `CronRepository` bound to the active pool."""
+    return CronRepository(pool)
 
 
 def get_wakeup(request: Request) -> WakeupBus | None:

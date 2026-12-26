@@ -2,15 +2,15 @@
 
 Distributed job queue and DAG workflow engine in Python 3.12 on PostgreSQL 16.
 
-Stage 2 is complete: bounded full-jitter exponential backoff, `Permanent` and `Retry(after=...)` SDK exceptions, idempotent enqueue replay (`Kiln-Idempotent-Replay: true`), dead-letter queue inspection/retry/discard, end-to-end cancellation with `AckCancel`, per-queue pause/resume and concurrency caps, keyset cursor pagination, async HTTP `Client`, and `kilnctl` v0 CLI.
+Stage 3 is complete: recurring cron schedules with IANA DST safety and `fire_once`/`skip` misfire policies, advisory-lock scheduler leader election & automatic failover, starvation-preventing priority aging, 7-day idempotency-key expiration, declarative DAG workflows with conditions/`continue_on_failure`/cancellation/hybrid inline-vs-scheduler advancement, `kiln-sdk` v0.3.0, and `kilnctl` v0.1 CLI.
 
 ## Architecture
 
-- **`kiln-api`** (`:8000`): FastAPI control plane for org provisioning, Bearer API key auth (Argon2id offloaded off the event loop), job enqueue/list/cancel/retry/claim, queue policy management & stats, DLQ inspection/discard, and worker listing.
-- **`kiln-dispatch`** (`:50051`): Async gRPC Dispatcher (`proto/kiln/v1/dispatcher.proto`) handling `Register`, `Claim` (respecting queue pause & `max_concurrency`), bidirectional streaming `Heartbeat`, `Complete`, `Fail` (with backoff/DLQ), and `AckCancel`.
-- **`kiln-scheduler`**: Background maintenance process running concurrent `reap_expired_leases` (with backoff scheduling and DLQ insertion) and `promote_due_jobs` sweeps with `FOR UPDATE SKIP LOCKED` and post-commit wake-ups.
-- **`kiln-sdk`** (`sdk/kiln_sdk/`): Async Python `Worker` & HTTP `Client` with concurrency bounding (`asyncio.Semaphore`), monotonic local deadlines, cooperative cancellation (`AckCancel`), `Permanent`/`Retry` exceptions, automatic heartbeat streaming, and graceful shutdown draining.
-- **`kilnctl`** (`kiln/cli/`): Typer CLI for managing jobs, DLQ entries, queues, and workers (`--base-url`, `--api-key`, `--json`).
+- **`kiln-api`** (`:8000`): FastAPI control plane for org provisioning, Bearer API key auth (Argon2id offloaded off the event loop), job enqueue/list/cancel/retry/claim, queue policy management & stats, DLQ inspection/discard, worker listing, DAG workflows (`/v1/workflows`), and admin cron schedules (`/v1/crons`).
+- **`kiln-dispatch`** (`:50051`): Async gRPC Dispatcher (`proto/kiln/v1/dispatcher.proto`) handling `Register`, `Claim` (respecting queue pause, `max_concurrency`, and optional priority aging), bidirectional streaming `Heartbeat`, `Complete`, `Fail` (with backoff/DLQ), and `AckCancel`, plus inline DAG advancement for `< 50` children.
+- **`kiln-scheduler`**: High-availability background maintenance process elected via PostgreSQL session advisory locks, running concurrent `reap_expired_leases`, `promote_due_jobs`, `fire_due_crons`, `advance_pending_workflows` (wide DAGs `>= 50` children), and `cleanup_expired_idempotency_keys` (`> 7` days) with post-commit Redis wake-ups.
+- **`kiln-sdk`** (`sdk/kiln_sdk/`, v0.3.0): Async Python `Worker` & HTTP `Client` (including workflow and cron management methods) with concurrency bounding (`asyncio.Semaphore`), monotonic local deadlines, cooperative cancellation (`AckCancel`), `Permanent`/`Retry` exceptions, automatic heartbeat streaming, and graceful shutdown draining.
+- **`kilnctl`** (`kiln/cli/`, v0.1): Typer CLI for managing jobs, DLQ entries, queues, workers, DAG workflows (`wf`), and crons (`crons`).
 
 ## Prerequisites
 
@@ -46,7 +46,7 @@ Stage 2 is complete: bounded full-jitter exponential backoff, `Permanent` and `R
    make up
    ```
 
-5. Apply database migrations (`0001_stage0`, `0002_stage1`, `0003_stage2`):
+5. Apply database migrations (`0001_stage0` through `0004_stage3`):
 
    ```bash
    make migrate
@@ -60,7 +60,7 @@ Stage 2 is complete: bounded full-jitter exponential backoff, `Permanent` and `R
    make run-scheduler
    ```
 
-7. Run linting, strict type-checking, and the full test suite (unit, CLI, integration, concurrency, and hard-kill chaos):
+7. Run linting, strict type-checking, and the full test suite (unit, CLI, Stage 0–3 integration, 1,000-step DAG, concurrency, and worker-kill / scheduler-failover chaos):
 
    ```bash
    make lint
@@ -80,6 +80,19 @@ uv run kilnctl queues resume emails
 uv run kilnctl dlq list --queue emails
 uv run kilnctl dlq retry <job_id>
 uv run kilnctl workers ls --json
+
+# DAG workflows
+uv run kilnctl wf submit workflow.json
+uv run kilnctl wf get <workflow_id> --watch
+uv run kilnctl wf ls --status running
+uv run kilnctl wf cancel <workflow_id>
+
+# Admin cron schedules
+uv run kilnctl crons create nightly-etl etl "0 2 * * *" '{"full":true}' --timezone Asia/Kolkata
+uv run kilnctl crons ls --enabled
+uv run kilnctl crons pause <cron_id>
+uv run kilnctl crons resume <cron_id>
+uv run kilnctl crons delete <cron_id>
 ```
 
 ## Minimal Client & Worker Example
@@ -130,3 +143,5 @@ asyncio.run(enqueue_example())
 - [ADR-001: Python 3.12 + Raw `asyncpg` SQL Without an ORM](docs/adr/ADR-001-python-asyncpg-no-orm.md)
 - [ADR-004: Lease-Based Execution and Fencing Tokens](docs/adr/ADR-004-leases-and-fencing-tokens.md)
 - [ADR-005: At-Least-Once Delivery, Retries, Idempotency, and DLQ](docs/adr/ADR-005-at-least-once-retries-idempotency-dlq.md)
+- [ADR-006: Advisory-Lock Leader Election for Scheduler Failover](docs/adr/ADR-006-advisory-lock-leader-election.md)
+- [ADR-007: Inline vs. Scheduler DAG Workflow Advancement](docs/adr/ADR-007-dag-advancement-inline-vs-scheduler.md)

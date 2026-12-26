@@ -6,6 +6,8 @@ from pydantic import BaseModel
 
 from kiln.queue.retry import compute_backoff_s, resolve_retry_params
 from kiln.queue.state import JobStatus, assert_transition
+from kiln.queue.wakeup import WakeupBus
+from kiln.workflow.advance import on_workflow_job_terminal
 
 _SQL_DIR = Path(__file__).resolve().parent.parent / "store" / "sql"
 _REAP_EXPIRED_LEASES_SQL = (_SQL_DIR / "reap_expired_leases.sql").read_text(encoding="utf-8")
@@ -22,28 +24,34 @@ class ReapedJob(BaseModel):
     attempt_id: UUID | None
     queue: str
     status: JobStatus
+    workflow_id: UUID | None = None
 
 
 async def reap_expired_leases(
     pool: asyncpg.Pool,
     *,
     batch_size: int,
+    wakeup: WakeupBus | None = None,
 ) -> list[ReapedJob]:
     """Reclaim expired leases, close attempts, schedule retry backoff, or dead-letter."""
+    wake_targets: list[tuple[UUID, str]] = []
     async with pool.acquire() as conn, conn.transaction():
         rows = await conn.fetch(_REAP_EXPIRED_LEASES_SQL, batch_size)
         reaped: list[ReapedJob] = []
         attempt_closes: list[tuple[UUID, UUID, UUID, str, str]] = []
         backoff_updates: list[tuple[UUID, UUID, float]] = []
         dlq_inserts: list[tuple[UUID, UUID, str, str]] = []
+        dead_wf_jobs: list[tuple[UUID, UUID, UUID]] = []
 
         for row in rows:
+            wf_id: UUID | None = row["workflow_id"]
             job = ReapedJob(
                 id=row["id"],
                 org_id=row["org_id"],
                 attempt_id=row["attempt_id"],
                 queue=str(row["queue"]),
                 status=JobStatus(str(row["status"])),
+                workflow_id=wf_id,
             )
             assert_transition(JobStatus.RUNNING, job.status)
             reaped.append(job)
@@ -68,6 +76,8 @@ async def reap_expired_leases(
                 backoff_updates.append((job.org_id, job.id, backoff_s))
             elif job.status == JobStatus.DEAD:
                 dlq_inserts.append((job.id, job.org_id, job.queue, "lease expired"))
+                if wf_id is not None:
+                    dead_wf_jobs.append((job.org_id, job.id, wf_id))
 
         if attempt_closes:
             await conn.executemany(_CLOSE_JOB_ATTEMPT_SQL, attempt_closes)
@@ -75,5 +85,19 @@ async def reap_expired_leases(
             await conn.executemany(_SET_JOB_BACKOFF_SQL, backoff_updates)
         if dlq_inserts:
             await conn.executemany(_INSERT_DEAD_LETTER_SQL, dlq_inserts)
+        for wf_org_id, wf_job_id, wf_id in dead_wf_jobs:
+            wake_targets.extend(
+                await on_workflow_job_terminal(
+                    conn,
+                    org_id=wf_org_id,
+                    job_id=wf_job_id,
+                    workflow_id=wf_id,
+                    step_status="failed",
+                )
+            )
+
+    if wakeup is not None and wake_targets:
+        for org_id, queue in dict.fromkeys(wake_targets):
+            await wakeup.publish(org_id, queue)
 
     return reaped
