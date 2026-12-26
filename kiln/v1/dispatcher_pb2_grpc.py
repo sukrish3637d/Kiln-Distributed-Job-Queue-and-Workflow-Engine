@@ -59,6 +59,11 @@ class DispatcherStub:
                 request_serializer=kiln_dot_v1_dot_dispatcher__pb2.FailRequest.SerializeToString,
                 response_deserializer=kiln_dot_v1_dot_dispatcher__pb2.Ack.FromString,
                 _registered_method=True)
+        self.AckCancel = channel.unary_unary(
+                '/kiln.v1.Dispatcher/AckCancel',
+                request_serializer=kiln_dot_v1_dot_dispatcher__pb2.CancelAckRequest.SerializeToString,
+                response_deserializer=kiln_dot_v1_dot_dispatcher__pb2.Ack.FromString,
+                _registered_method=True)
 
 
 class DispatcherServicer:
@@ -94,6 +99,12 @@ class DispatcherServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def AckCancel(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_DispatcherServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -120,6 +131,11 @@ def add_DispatcherServicer_to_server(servicer, server):
             'Fail': grpc.unary_unary_rpc_method_handler(
                     servicer.Fail,
                     request_deserializer=kiln_dot_v1_dot_dispatcher__pb2.FailRequest.FromString,
+                    response_serializer=kiln_dot_v1_dot_dispatcher__pb2.Ack.SerializeToString,
+            ),
+            'AckCancel': grpc.unary_unary_rpc_method_handler(
+                    servicer.AckCancel,
+                    request_deserializer=kiln_dot_v1_dot_dispatcher__pb2.CancelAckRequest.FromString,
                     response_serializer=kiln_dot_v1_dot_dispatcher__pb2.Ack.SerializeToString,
             ),
     }
@@ -257,6 +273,33 @@ class Dispatcher:
             target,
             '/kiln.v1.Dispatcher/Fail',
             kiln_dot_v1_dot_dispatcher__pb2.FailRequest.SerializeToString,
+            kiln_dot_v1_dot_dispatcher__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AckCancel(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiln.v1.Dispatcher/AckCancel',
+            kiln_dot_v1_dot_dispatcher__pb2.CancelAckRequest.SerializeToString,
             kiln_dot_v1_dot_dispatcher__pb2.Ack.FromString,
             options,
             channel_credentials,

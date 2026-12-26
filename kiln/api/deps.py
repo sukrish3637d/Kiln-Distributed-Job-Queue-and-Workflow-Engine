@@ -12,6 +12,8 @@ from kiln.config import Settings
 from kiln.queue.wakeup import WakeupBus
 from kiln.store.repo_jobs import JobRepository
 from kiln.store.repo_orgs import OrgRepository
+from kiln.store.repo_queues import QueueRepository
+from kiln.store.repo_workers import WorkerRepository
 
 
 def get_settings(request: Request) -> Settings:
@@ -38,6 +40,16 @@ def get_org_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> OrgReposit
 def get_job_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> JobRepository:
     """Provide a `JobRepository` bound to the active pool."""
     return JobRepository(pool)
+
+
+def get_queue_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> QueueRepository:
+    """Provide a `QueueRepository` bound to the active pool."""
+    return QueueRepository(pool)
+
+
+def get_worker_repo(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> WorkerRepository:
+    """Provide a `WorkerRepository` bound to the active pool."""
+    return WorkerRepository(pool)
 
 
 def get_wakeup(request: Request) -> WakeupBus | None:

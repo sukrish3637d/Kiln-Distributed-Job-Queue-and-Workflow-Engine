@@ -296,6 +296,9 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
         worker_id = await self._parse_uuid(request.worker_id, "worker_id", context)
         job_id = await self._parse_uuid(request.job_id, "job_id", context)
         attempt_id = await self._parse_uuid(request.attempt_id, "attempt_id", context)
+        retry_after_s = (
+            int(request.retry_after_s) if request.HasField("retry_after_s") else None
+        )
 
         ack = await self._job_repo.fail(
             org_id=auth.org_id,
@@ -304,6 +307,32 @@ class DispatcherServicer(dispatcher_pb2_grpc.DispatcherServicer):
             worker_id=worker_id,
             error=request.error,
             retryable=bool(request.retryable),
+            retry_after_s=retry_after_s,
+        )
+        return dispatcher_pb2.Ack(
+            accepted=ack.accepted,
+            stale=ack.stale,
+            status=ack.status,
+            reason=ack.reason,
+        )
+
+    async def AckCancel(
+        self,
+        request: Any,
+        context: grpc.aio.ServicerContext,
+    ) -> Any:
+        """Acknowledge cooperative cancellation of a fenced running job attempt."""
+        auth = await self._authenticate(context, _DISPATCH_ROLES)
+        worker_id = await self._parse_uuid(request.worker_id, "worker_id", context)
+        job_id = await self._parse_uuid(request.job_id, "job_id", context)
+        attempt_id = await self._parse_uuid(request.attempt_id, "attempt_id", context)
+
+        ack = await self._job_repo.ack_cancel(
+            org_id=auth.org_id,
+            job_id=job_id,
+            attempt_id=attempt_id,
+            worker_id=worker_id,
+            reason=request.reason or "cancel_requested",
         )
         return dispatcher_pb2.Ack(
             accepted=ack.accepted,

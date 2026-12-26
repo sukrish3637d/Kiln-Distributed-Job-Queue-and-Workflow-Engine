@@ -6,7 +6,9 @@ WITH picked AS (
         current_attempt_id AS attempt_id,
         queue,
         attempts,
-        max_attempts
+        max_attempts,
+        retry_base_s AS job_base_s,
+        retry_cap_s AS job_cap_s
     FROM jobs
     WHERE status = 'running'
       AND lease_expires_at < now()
@@ -34,6 +36,9 @@ SET
     END,
     updated_at = now()
 FROM picked AS p
+LEFT JOIN queues AS q
+  ON q.org_id = p.org_id
+ AND q.name = p.queue
 WHERE j.id = p.id
   AND j.status = 'running'
   AND j.lease_expires_at < now()
@@ -42,4 +47,9 @@ RETURNING
     p.org_id,
     p.attempt_id,
     p.queue,
-    j.status;
+    j.status,
+    j.attempts,
+    p.job_base_s,
+    p.job_cap_s,
+    q.retry_base_s AS queue_base_s,
+    q.retry_cap_s AS queue_cap_s;

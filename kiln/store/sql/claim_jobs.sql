@@ -53,6 +53,8 @@ RETURNING
     j.step_key,
     j.cancel_requested,
     j.last_error,
+    j.retry_base_s,
+    j.retry_cap_s,
     j.created_at,
     j.updated_at,
     j.finished_at;

@@ -9,7 +9,9 @@ INSERT INTO jobs (
     idempotency_key,
     run_at,
     max_attempts,
-    timeout_s
+    timeout_s,
+    retry_base_s,
+    retry_cap_s
 )
 VALUES (
     $1,
@@ -25,8 +27,11 @@ VALUES (
     $6,
     COALESCE($7::timestamptz, now()),
     $8,
-    $9
+    $9,
+    $11::double precision,
+    $12::double precision
 )
+ON CONFLICT (org_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 RETURNING
     id,
     org_id,
@@ -48,6 +53,8 @@ RETURNING
     step_key,
     cancel_requested,
     last_error,
+    retry_base_s,
+    retry_cap_s,
     created_at,
     updated_at,
     finished_at;

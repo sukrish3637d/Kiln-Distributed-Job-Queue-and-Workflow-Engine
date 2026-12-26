@@ -1,0 +1,40 @@
+UPDATE jobs
+SET status = 'pending',
+    attempts = 0,
+    run_at = now(),
+    cancel_requested = FALSE,
+    last_error = NULL,
+    worker_id = NULL,
+    current_attempt_id = NULL,
+    lease_expires_at = NULL,
+    finished_at = NULL,
+    updated_at = now()
+WHERE org_id = $1
+  AND id = $2
+  AND status = 'dead'
+RETURNING
+    id,
+    org_id,
+    queue,
+    status,
+    priority,
+    payload,
+    payload_meta,
+    result,
+    idempotency_key,
+    run_at,
+    max_attempts,
+    attempts,
+    timeout_s,
+    lease_expires_at,
+    worker_id,
+    current_attempt_id,
+    workflow_id,
+    step_key,
+    cancel_requested,
+    last_error,
+    retry_base_s,
+    retry_cap_s,
+    created_at,
+    updated_at,
+    finished_at;

@@ -223,6 +223,14 @@ async def test_stale_attempt_fencing_rejects_zombie_worker(grpc_env: GrpcEnv) ->
         assert attempts_after_reap[0]["id"] == UUID(attempt_1)
         assert attempts_after_reap[0]["outcome"] == "lease_expired"
 
+        # Bypass default jittered backoff so promote_due_jobs() runs deterministically.
+        async with grpc_env.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET run_at = now() WHERE org_id = $1 AND id = $2",
+                org_id,
+                job.id,
+            )
+
         promoted = await promote_due_jobs(grpc_env.pool, batch_size=100)
         assert any(item.id == job.id and item.status == JobStatus.PENDING for item in promoted)
 
@@ -356,6 +364,14 @@ async def test_fail_retries_then_moves_to_dead(grpc_env: GrpcEnv) -> None:
         after_fail_1 = await job_repo.get_job(org_id, job.id)
         assert after_fail_1 is not None
         assert after_fail_1.status == JobStatus.SCHEDULED
+
+        # Bypass default jittered backoff so promote_due_jobs() runs deterministically.
+        async with grpc_env.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET run_at = now() WHERE org_id = $1 AND id = $2",
+                org_id,
+                job.id,
+            )
 
         promoted = await promote_due_jobs(grpc_env.pool, batch_size=100)
         assert any(item.id == job.id and item.status == JobStatus.PENDING for item in promoted)

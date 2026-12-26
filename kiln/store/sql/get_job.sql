@@ -19,6 +19,8 @@ SELECT
     step_key,
     cancel_requested,
     last_error,
+    retry_base_s,
+    retry_cap_s,
     created_at,
     updated_at,
     finished_at

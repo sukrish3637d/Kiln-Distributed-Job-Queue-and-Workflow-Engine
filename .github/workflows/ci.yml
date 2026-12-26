@@ -34,3 +34,6 @@ jobs:
         env:
           PYTHONASYNCIODEBUG: "1"
         run: uv run pytest -v
+
+      - name: Smoke check kilnctl CLI
+        run: uv run --no-sync kilnctl --help

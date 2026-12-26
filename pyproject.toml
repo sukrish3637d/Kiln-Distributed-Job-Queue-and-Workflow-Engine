@@ -15,15 +15,20 @@ dependencies = [
     "fastapi",
     "greenlet",
     "grpcio>=1.68.0",
+    "httpx>=0.27.0",
     "orjson",
     "protobuf>=5.29.0",
     "pydantic",
     "pydantic-settings",
     "redis>=5.2.0",
     "structlog",
+    "typer>=0.15.0",
     "uuid6",
     "uvicorn[standard]",
 ]
+
+[project.scripts]
+kilnctl = "kiln.cli.main:app"
 
 [dependency-groups]
 dev = [
@@ -62,6 +67,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID", "ASYNC"]
 [tool.mypy]
 strict = true
 python_version = "3.12"
+mypy_path = "sdk"
 exclude = ["kiln/v1/"]
 
 [[tool.mypy.overrides]]

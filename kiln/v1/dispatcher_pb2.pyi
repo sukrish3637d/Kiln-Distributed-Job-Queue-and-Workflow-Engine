@@ -128,6 +128,18 @@ class FailRequest(_message.Message):
     retry_after_s: int
     def __init__(self, worker_id: _Optional[str] = ..., job_id: _Optional[str] = ..., attempt_id: _Optional[str] = ..., error: _Optional[str] = ..., retryable: _Optional[bool] = ..., retry_after_s: _Optional[int] = ...) -> None: ...
 
+class CancelAckRequest(_message.Message):
+    __slots__ = ("worker_id", "job_id", "attempt_id", "reason")
+    WORKER_ID_FIELD_NUMBER: _ClassVar[int]
+    JOB_ID_FIELD_NUMBER: _ClassVar[int]
+    ATTEMPT_ID_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    worker_id: str
+    job_id: str
+    attempt_id: str
+    reason: str
+    def __init__(self, worker_id: _Optional[str] = ..., job_id: _Optional[str] = ..., attempt_id: _Optional[str] = ..., reason: _Optional[str] = ...) -> None: ...
+
 class Ack(_message.Message):
     __slots__ = ("accepted", "stale", "status", "reason")
     ACCEPTED_FIELD_NUMBER: _ClassVar[int]

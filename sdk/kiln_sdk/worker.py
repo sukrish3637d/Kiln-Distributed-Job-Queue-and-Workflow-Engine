@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import inspect
+import math
 import os
 import signal
 import socket
@@ -14,6 +15,7 @@ import structlog
 
 from kiln.v1 import dispatcher_pb2, dispatcher_pb2_grpc
 from kiln_sdk.context import JobContext, JobHandler
+from kiln_sdk.exceptions import Permanent, Retry
 from kiln_sdk.models import ClaimedJob
 
 _logger = structlog.get_logger(__name__)
@@ -402,15 +404,33 @@ class Worker:
                     )
                     return
                 if ctx.cancel_reason == "cancel_requested":
-                    # Stage 2 wires dedicated cancel ack
-                    await self._safe_fail(
+                    await self._safe_ack_cancel(
                         stub,
                         job,
-                        error="task cancelled",
-                        retryable=True,
+                        reason="cancel_requested",
                     )
                     return
                 raise
+            except Permanent as exc:
+                await self._safe_fail(
+                    stub,
+                    job,
+                    error=str(exc) or "permanent failure",
+                    retryable=False,
+                )
+                return
+            except Retry as exc:
+                retry_after_s: int | None = None
+                if exc.after is not None:
+                    retry_after_s = min(2_147_483_647, math.ceil(exc.after))
+                await self._safe_fail(
+                    stub,
+                    job,
+                    error=str(exc) or "retry requested",
+                    retryable=True,
+                    retry_after_s=retry_after_s,
+                )
+                return
             except TimeoutError:
                 ctx.request_cancel("timeout")
                 await self._safe_fail(
@@ -473,19 +493,28 @@ class Worker:
         *,
         error: str,
         retryable: bool,
+        retry_after_s: int | None = None,
     ) -> None:
         assert self._worker_id is not None
         try:
-            ack = await stub.Fail(
-                dispatcher_pb2.FailRequest(
+            if retry_after_s is not None:
+                req = dispatcher_pb2.FailRequest(
                     worker_id=self._worker_id,
                     job_id=job.job_id,
                     attempt_id=job.attempt_id,
                     error=error,
                     retryable=retryable,
-                ),
-                metadata=self._metadata,
-            )
+                    retry_after_s=retry_after_s,
+                )
+            else:
+                req = dispatcher_pb2.FailRequest(
+                    worker_id=self._worker_id,
+                    job_id=job.job_id,
+                    attempt_id=job.attempt_id,
+                    error=error,
+                    retryable=retryable,
+                )
+            ack = await stub.Fail(req, metadata=self._metadata)
             if ack.stale or not ack.accepted:
                 _logger.warning(
                     "stale_attempt",
@@ -498,6 +527,42 @@ class Worker:
         except grpc.aio.AioRpcError as exc:
             _logger.warning(
                 "fail_rpc_failed",
+                job_id=job.job_id,
+                attempt_id=job.attempt_id,
+                code=str(exc.code()),
+                details=exc.details(),
+            )
+
+    async def _safe_ack_cancel(
+        self,
+        stub: Any,
+        job: ClaimedJob,
+        *,
+        reason: str,
+    ) -> None:
+        assert self._worker_id is not None
+        try:
+            ack = await stub.AckCancel(
+                dispatcher_pb2.CancelAckRequest(
+                    worker_id=self._worker_id,
+                    job_id=job.job_id,
+                    attempt_id=job.attempt_id,
+                    reason=reason,
+                ),
+                metadata=self._metadata,
+            )
+            if ack.stale or not ack.accepted:
+                _logger.warning(
+                    "stale_attempt",
+                    operation="ack_cancel",
+                    job_id=job.job_id,
+                    attempt_id=job.attempt_id,
+                    status=str(ack.status),
+                    reason=str(ack.reason),
+                )
+        except grpc.aio.AioRpcError as exc:
+            _logger.warning(
+                "ack_cancel_rpc_failed",
                 job_id=job.job_id,
                 attempt_id=job.attempt_id,
                 code=str(exc.code()),

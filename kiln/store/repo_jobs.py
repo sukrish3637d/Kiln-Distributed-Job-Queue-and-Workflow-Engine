@@ -1,23 +1,41 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
 from pydantic import BaseModel
 
+from kiln.queue.retry import compute_backoff_s, resolve_retry_params
 from kiln.queue.state import JobStatus, assert_transition, new_uuid7
 
 _SQL_DIR = Path(__file__).resolve().parent / "sql"
 _ENQUEUE_JOB_SQL = (_SQL_DIR / "enqueue_job.sql").read_text(encoding="utf-8")
 _GET_JOB_SQL = (_SQL_DIR / "get_job.sql").read_text(encoding="utf-8")
+_GET_JOB_BY_IDEM_SQL = (_SQL_DIR / "get_job_by_idempotency_key.sql").read_text(encoding="utf-8")
+_GET_JOB_ATTEMPTS_SQL = (_SQL_DIR / "get_job_attempts.sql").read_text(encoding="utf-8")
+_LIST_JOBS_SQL = (_SQL_DIR / "list_jobs.sql").read_text(encoding="utf-8")
 _CLAIM_JOBS_SQL = (_SQL_DIR / "claim_jobs.sql").read_text(encoding="utf-8")
 _INSERT_JOB_ATTEMPT_SQL = (_SQL_DIR / "insert_job_attempt.sql").read_text(encoding="utf-8")
 _HEARTBEAT_JOB_SQL = (_SQL_DIR / "heartbeat_job.sql").read_text(encoding="utf-8")
 _COMPLETE_JOB_SQL = (_SQL_DIR / "complete_job.sql").read_text(encoding="utf-8")
+_GET_JOB_FOR_FAIL_SQL = (_SQL_DIR / "get_job_for_fail.sql").read_text(encoding="utf-8")
 _FAIL_JOB_SQL = (_SQL_DIR / "fail_job.sql").read_text(encoding="utf-8")
 _CLOSE_JOB_ATTEMPT_SQL = (_SQL_DIR / "close_job_attempt.sql").read_text(encoding="utf-8")
 _GET_JOB_STATUS_SQL = (_SQL_DIR / "get_job_status.sql").read_text(encoding="utf-8")
+_INSERT_DEAD_LETTER_SQL = (_SQL_DIR / "insert_dead_letter.sql").read_text(encoding="utf-8")
+_LIST_DEAD_LETTERS_SQL = (_SQL_DIR / "list_dead_letters.sql").read_text(encoding="utf-8")
+_GET_DEAD_LETTER_SQL = (_SQL_DIR / "get_dead_letter.sql").read_text(encoding="utf-8")
+_RETRY_DEAD_JOB_SQL = (_SQL_DIR / "retry_dead_job.sql").read_text(encoding="utf-8")
+_MARK_DEAD_LETTER_RETRIED_SQL = (_SQL_DIR / "mark_dead_letter_retried.sql").read_text(
+    encoding="utf-8"
+)
+_DISCARD_DEAD_LETTER_SQL = (_SQL_DIR / "discard_dead_letter.sql").read_text(encoding="utf-8")
+_CANCEL_JOB_SQL = (_SQL_DIR / "cancel_job.sql").read_text(encoding="utf-8")
+_ACK_CANCEL_JOB_SQL = (_SQL_DIR / "ack_cancel_job.sql").read_text(encoding="utf-8")
+_GET_QUEUE_POLICIES_SQL = (_SQL_DIR / "get_queue_policies.sql").read_text(encoding="utf-8")
+_LOCK_QUEUE_POLICY_SQL = (_SQL_DIR / "lock_queue_policy.sql").read_text(encoding="utf-8")
+_COUNT_RUNNING_IN_QUEUE_SQL = (_SQL_DIR / "count_running_in_queue.sql").read_text(encoding="utf-8")
 
 
 class JobRecord(BaseModel):
@@ -43,9 +61,61 @@ class JobRecord(BaseModel):
     step_key: str | None = None
     cancel_requested: bool
     last_error: str | None = None
+    retry_base_s: float | None = None
+    retry_cap_s: float | None = None
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None = None
+
+
+class EnqueueResult(BaseModel):
+    """Result of an idempotent enqueue operation."""
+
+    job: JobRecord
+    replayed: bool
+
+
+class JobAttemptRecord(BaseModel):
+    """Database record for an execution attempt row."""
+
+    id: UUID
+    org_id: UUID
+    job_id: UUID
+    attempt_no: int
+    worker_id: UUID
+    started_at: datetime
+    finished_at: datetime | None = None
+    outcome: str | None = None
+    error: str | None = None
+    duration_ms: int | None = None
+
+
+class DeadLetterRecord(BaseModel):
+    """Database record for a dead-letter entry, optionally joined with job metadata."""
+
+    job_id: UUID
+    org_id: UUID
+    queue: str
+    reason: str
+    dead_at: datetime
+    retried_at: datetime | None = None
+    discarded_at: datetime | None = None
+    attempts: int | None = None
+    max_attempts: int | None = None
+    last_error: str | None = None
+
+
+class CancelJobResult(BaseModel):
+    """Outcome of a cancel request against a job."""
+
+    job: JobRecord | None = None
+    outcome: Literal[
+        "cancelled",
+        "cancel_requested",
+        "not_found",
+        "already_cancelled",
+        "not_cancellable",
+    ]
 
 
 class HeartbeatResult(BaseModel):
@@ -60,7 +130,7 @@ class HeartbeatResult(BaseModel):
 
 
 class AckResult(BaseModel):
-    """Outcome of a fenced job completion or failure acknowledgement."""
+    """Outcome of a fenced job completion, failure, or cancel acknowledgement."""
 
     accepted: bool
     stale: bool
@@ -70,12 +140,12 @@ class AckResult(BaseModel):
 
 
 class JobRepository:
-    """Async repository for tenant-scoped job operations."""
+    """Async repository for tenant-scoped job, attempt, cancel, and DLQ operations."""
 
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
 
-    async def enqueue_job(
+    async def enqueue_job_with_replay(
         self,
         *,
         org_id: UUID,
@@ -87,8 +157,10 @@ class JobRepository:
         max_attempts: int = 3,
         timeout_s: int = 300,
         payload_meta: dict[str, Any] | None = None,
-    ) -> JobRecord:
-        """Insert a new job row and return the persisted record."""
+        retry_base_s: float | None = None,
+        retry_cap_s: float | None = None,
+    ) -> EnqueueResult:
+        """Insert a job or return the existing row on idempotency-key conflict."""
         job_id = new_uuid7()
         meta = payload_meta if payload_meta is not None else {}
         async with self._pool.acquire() as conn:
@@ -104,10 +176,60 @@ class JobRepository:
                 max_attempts,
                 timeout_s,
                 meta,
+                retry_base_s,
+                retry_cap_s,
             )
-        if row is None:
-            raise RuntimeError("enqueue_job returned no row.")
-        return JobRecord.model_validate(dict(row))
+            if row is not None:
+                return EnqueueResult(
+                    job=JobRecord.model_validate(dict(row)),
+                    replayed=False,
+                )
+
+            if idempotency_key is None:
+                raise RuntimeError("enqueue_job returned no row without idempotency_key.")
+
+            existing_row = await conn.fetchrow(_GET_JOB_BY_IDEM_SQL, org_id, idempotency_key)
+        if existing_row is None:
+            raise RuntimeError("Conflicting job could not be retrieved by idempotency_key.")
+        return EnqueueResult(
+            job=JobRecord.model_validate(dict(existing_row)),
+            replayed=True,
+        )
+
+    async def enqueue_job(
+        self,
+        *,
+        org_id: UUID,
+        queue: str,
+        payload: dict[str, Any],
+        priority: int = 5,
+        idempotency_key: str | None = None,
+        run_at: datetime | None = None,
+        max_attempts: int = 3,
+        timeout_s: int = 300,
+        payload_meta: dict[str, Any] | None = None,
+        retry_base_s: float | None = None,
+        retry_cap_s: float | None = None,
+    ) -> JobRecord:
+        """Insert a new job row, raising `UniqueViolationError` on duplicate idempotency_key."""
+        result = await self.enqueue_job_with_replay(
+            org_id=org_id,
+            queue=queue,
+            payload=payload,
+            priority=priority,
+            idempotency_key=idempotency_key,
+            run_at=run_at,
+            max_attempts=max_attempts,
+            timeout_s=timeout_s,
+            payload_meta=payload_meta,
+            retry_base_s=retry_base_s,
+            retry_cap_s=retry_cap_s,
+        )
+        if result.replayed:
+            raise asyncpg.UniqueViolationError(
+                "A job with the given idempotency_key already exists."
+            )
+        return result.job
 
     async def get_job(self, org_id: UUID, job_id: UUID) -> JobRecord | None:
         """Fetch a single job scoped to `org_id`."""
@@ -116,6 +238,40 @@ class JobRepository:
         if row is None:
             return None
         return JobRecord.model_validate(dict(row))
+
+    async def get_job_attempts(self, org_id: UUID, job_id: UUID) -> list[JobAttemptRecord]:
+        """Return all attempt rows for a job ordered by `attempt_no` ascending."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(_GET_JOB_ATTEMPTS_SQL, org_id, job_id)
+        return [JobAttemptRecord.model_validate(dict(row)) for row in rows]
+
+    async def list_jobs(
+        self,
+        *,
+        org_id: UUID,
+        queue: str | None = None,
+        status: JobStatus | None = None,
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        cursor_created_at: datetime | None = None,
+        cursor_id: UUID | None = None,
+        limit: int = 50,
+    ) -> list[JobRecord]:
+        """List jobs scoped to `org_id` with optional filters and keyset pagination."""
+        status_value = status.value if status is not None else None
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                _LIST_JOBS_SQL,
+                org_id,
+                queue,
+                status_value,
+                created_after,
+                created_before,
+                cursor_created_at,
+                cursor_id,
+                limit,
+            )
+        return [JobRecord.model_validate(dict(row)) for row in rows]
 
     async def claim_jobs(
         self,
@@ -126,27 +282,83 @@ class JobRepository:
         worker_id: UUID,
         lease_seconds: int,
     ) -> list[JobRecord]:
-        """Claim up to `limit` pending jobs and record attempt rows in one transaction."""
-        attempt_ids = [new_uuid7() for _ in range(limit)]
+        """Claim up to `limit` pending jobs respecting queue pause and concurrency policies."""
+        unique_queues = sorted(set(queues))
+        if not unique_queues or limit <= 0:
+            return []
+
         async with self._pool.acquire() as conn, conn.transaction():
-            rows = await conn.fetch(
-                _CLAIM_JOBS_SQL,
-                org_id,
-                queues,
-                limit,
-                worker_id,
-                attempt_ids,
-                lease_seconds,
+            policy_rows = await conn.fetch(_GET_QUEUE_POLICIES_SQL, org_id, unique_queues)
+            has_active_policy = any(
+                bool(row["paused"]) or row["max_concurrency"] is not None for row in policy_rows
             )
-            jobs = [JobRecord.model_validate(dict(row)) for row in rows]
-            if jobs:
+
+            claimed_jobs: list[JobRecord] = []
+            if not has_active_policy:
+                attempt_ids = [new_uuid7() for _ in range(limit)]
+                rows = await conn.fetch(
+                    _CLAIM_JOBS_SQL,
+                    org_id,
+                    unique_queues,
+                    limit,
+                    worker_id,
+                    attempt_ids,
+                    lease_seconds,
+                )
+                claimed_jobs = [JobRecord.model_validate(dict(row)) for row in rows]
+            else:
+                policy_map = {str(row["name"]): row for row in policy_rows}
+                remaining = limit
+                for qname in unique_queues:
+                    if remaining <= 0:
+                        break
+                    policy = policy_map.get(qname)
+                    q_limit = remaining
+
+                    if policy is not None:
+                        if bool(policy["paused"]):
+                            continue
+                        if policy["max_concurrency"] is not None:
+                            locked = await conn.fetchrow(_LOCK_QUEUE_POLICY_SQL, org_id, qname)
+                            if locked is not None:
+                                if bool(locked["paused"]):
+                                    continue
+                                locked_max = locked["max_concurrency"]
+                                if locked_max is not None:
+                                    running_count = int(
+                                        await conn.fetchval(
+                                            _COUNT_RUNNING_IN_QUEUE_SQL,
+                                            org_id,
+                                            qname,
+                                        )
+                                    )
+                                    allowed = max(0, int(locked_max) - running_count)
+                                    if allowed == 0:
+                                        continue
+                                    q_limit = min(remaining, allowed)
+
+                    attempt_ids = [new_uuid7() for _ in range(q_limit)]
+                    rows = await conn.fetch(
+                        _CLAIM_JOBS_SQL,
+                        org_id,
+                        [qname],
+                        q_limit,
+                        worker_id,
+                        attempt_ids,
+                        lease_seconds,
+                    )
+                    q_jobs = [JobRecord.model_validate(dict(row)) for row in rows]
+                    claimed_jobs.extend(q_jobs)
+                    remaining -= len(q_jobs)
+
+            if claimed_jobs:
                 assert_transition(JobStatus.PENDING, JobStatus.RUNNING)
                 attempt_rows = [
-                    (job.current_attempt_id, org_id, job.id, job.attempts, worker_id)
-                    for job in jobs
+                    (job.current_attempt_id, org_id, job.id, worker_id) for job in claimed_jobs
                 ]
                 await conn.executemany(_INSERT_JOB_ATTEMPT_SQL, attempt_rows)
-        return jobs
+
+        return claimed_jobs
 
     async def heartbeat(
         self,
@@ -241,9 +453,46 @@ class JobRepository:
         worker_id: UUID,
         error: str,
         retryable: bool,
+        retry_after_s: int | float | None = None,
     ) -> AckResult:
-        """Record a job failure, transitioning to `scheduled` (retry) or `dead`."""
+        """Record a job failure with backoff retry or dead-lettering in one transaction."""
         async with self._pool.acquire() as conn, conn.transaction():
+            meta_row = await conn.fetchrow(
+                _GET_JOB_FOR_FAIL_SQL,
+                org_id,
+                job_id,
+                attempt_id,
+                worker_id,
+            )
+            if meta_row is None:
+                status_row = await conn.fetchrow(_GET_JOB_STATUS_SQL, org_id, job_id)
+                if status_row is None:
+                    return AckResult(accepted=False, stale=True, reason="not_found")
+                return AckResult(
+                    accepted=False,
+                    stale=True,
+                    status=str(status_row["status"]),
+                    reason="stale_attempt",
+                )
+
+            attempts = int(meta_row["attempts"])
+            max_attempts = int(meta_row["max_attempts"])
+            if retryable and attempts < max_attempts:
+                base_s, cap_s = resolve_retry_params(
+                    job_base_s=meta_row["job_base_s"],
+                    job_cap_s=meta_row["job_cap_s"],
+                    queue_base_s=meta_row["queue_base_s"],
+                    queue_cap_s=meta_row["queue_cap_s"],
+                )
+                backoff_s = compute_backoff_s(
+                    attempts,
+                    base_s=base_s,
+                    cap_s=cap_s,
+                    retry_after_s=retry_after_s,
+                )
+            else:
+                backoff_s = 0.0
+
             row = await conn.fetchrow(
                 _FAIL_JOB_SQL,
                 org_id,
@@ -252,24 +501,104 @@ class JobRepository:
                 retryable,
                 error,
                 worker_id,
+                backoff_s,
+            )
+            if row is None:
+                status_row = await conn.fetchrow(_GET_JOB_STATUS_SQL, org_id, job_id)
+                if status_row is None:
+                    return AckResult(accepted=False, stale=True, reason="not_found")
+                return AckResult(
+                    accepted=False,
+                    stale=True,
+                    status=str(status_row["status"]),
+                    reason="stale_attempt",
+                )
+
+            target_status = JobStatus(str(row["status"]))
+            queue_name = str(row["queue"])
+            assert_transition(JobStatus.RUNNING, target_status)
+            outcome = "retry" if target_status == JobStatus.SCHEDULED else "failed"
+            await conn.execute(
+                _CLOSE_JOB_ATTEMPT_SQL,
+                org_id,
+                attempt_id,
+                job_id,
+                outcome,
+                error,
+            )
+            if target_status == JobStatus.DEAD:
+                reason = error if error else "max attempts exceeded"
+                await conn.execute(_INSERT_DEAD_LETTER_SQL, job_id, org_id, queue_name, reason)
+
+        return AckResult(
+            accepted=True,
+            stale=False,
+            status=target_status.value,
+            queue=queue_name,
+        )
+
+    async def cancel_job(self, org_id: UUID, job_id: UUID) -> CancelJobResult:
+        """Cancel a queued job immediately or flag a running job for cooperative cancellation."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            current_row = await conn.fetchrow(_GET_JOB_SQL, org_id, job_id)
+            if current_row is None:
+                return CancelJobResult(job=None, outcome="not_found")
+
+            current_job = JobRecord.model_validate(dict(current_row))
+            if current_job.status == JobStatus.CANCELLED:
+                return CancelJobResult(job=current_job, outcome="already_cancelled")
+            if current_job.status in (JobStatus.SUCCEEDED, JobStatus.DEAD):
+                return CancelJobResult(job=current_job, outcome="not_cancellable")
+
+            updated_row = await conn.fetchrow(_CANCEL_JOB_SQL, org_id, job_id)
+            if updated_row is None:
+                refetched = await conn.fetchrow(_GET_JOB_SQL, org_id, job_id)
+                if refetched is None:
+                    return CancelJobResult(job=None, outcome="not_found")
+                refetched_job = JobRecord.model_validate(dict(refetched))
+                if refetched_job.status == JobStatus.CANCELLED:
+                    return CancelJobResult(job=refetched_job, outcome="already_cancelled")
+                return CancelJobResult(job=refetched_job, outcome="not_cancellable")
+
+            updated_job = JobRecord.model_validate(dict(updated_row))
+            if updated_job.status == JobStatus.CANCELLED:
+                assert_transition(current_job.status, JobStatus.CANCELLED)
+                return CancelJobResult(job=updated_job, outcome="cancelled")
+            return CancelJobResult(job=updated_job, outcome="cancel_requested")
+
+    async def ack_cancel(
+        self,
+        *,
+        org_id: UUID,
+        job_id: UUID,
+        attempt_id: UUID,
+        worker_id: UUID,
+        reason: str = "cancel_requested",
+    ) -> AckResult:
+        """Acknowledge cooperative cancellation for a fenced running attempt."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                _ACK_CANCEL_JOB_SQL,
+                org_id,
+                job_id,
+                attempt_id,
+                worker_id,
             )
             if row is not None:
                 target_status = JobStatus(str(row["status"]))
                 assert_transition(JobStatus.RUNNING, target_status)
-                outcome = "retry" if target_status == JobStatus.SCHEDULED else "failed"
                 await conn.execute(
                     _CLOSE_JOB_ATTEMPT_SQL,
                     org_id,
                     attempt_id,
                     job_id,
-                    outcome,
-                    error,
+                    "cancelled",
+                    reason,
                 )
                 return AckResult(
                     accepted=True,
                     stale=False,
                     status=target_status.value,
-                    queue=str(row["queue"]),
                 )
 
             status_row = await conn.fetchrow(_GET_JOB_STATUS_SQL, org_id, job_id)
@@ -281,3 +610,51 @@ class JobRepository:
             status=str(status_row["status"]),
             reason="stale_attempt",
         )
+
+    async def list_dead_letters(
+        self,
+        *,
+        org_id: UUID,
+        queue: str | None = None,
+        cursor_dead_at: datetime | None = None,
+        cursor_job_id: UUID | None = None,
+        limit: int = 50,
+    ) -> list[DeadLetterRecord]:
+        """List active dead-letter entries scoped to `org_id`."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                _LIST_DEAD_LETTERS_SQL,
+                org_id,
+                queue,
+                cursor_dead_at,
+                cursor_job_id,
+                limit,
+            )
+        return [DeadLetterRecord.model_validate(dict(row)) for row in rows]
+
+    async def get_dead_letter(self, org_id: UUID, job_id: UUID) -> DeadLetterRecord | None:
+        """Fetch a dead-letter entry by `(org_id, job_id)`."""
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(_GET_DEAD_LETTER_SQL, org_id, job_id)
+        if row is None:
+            return None
+        return DeadLetterRecord.model_validate(dict(row))
+
+    async def retry_dead_job(self, org_id: UUID, job_id: UUID) -> JobRecord | None:
+        """Reset a dead job to `pending` (`attempts = 0`) and mark its DLQ entry retried."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(_RETRY_DEAD_JOB_SQL, org_id, job_id)
+            if row is None:
+                return None
+            job = JobRecord.model_validate(dict(row))
+            assert_transition(JobStatus.DEAD, job.status)
+            await conn.execute(_MARK_DEAD_LETTER_RETRIED_SQL, org_id, job_id)
+        return job
+
+    async def discard_dead_letter(self, org_id: UUID, job_id: UUID) -> DeadLetterRecord | None:
+        """Soft-discard an active dead-letter entry."""
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(_DISCARD_DEAD_LETTER_SQL, org_id, job_id)
+        if row is None:
+            return None
+        return DeadLetterRecord.model_validate(dict(row))

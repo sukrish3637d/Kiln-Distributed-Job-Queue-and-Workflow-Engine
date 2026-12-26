@@ -4,7 +4,7 @@ SET status = CASE
         ELSE 'dead'
     END,
     run_at = CASE
-        WHEN $4::boolean AND attempts < max_attempts THEN now()
+        WHEN $4::boolean AND attempts < max_attempts THEN now() + make_interval(secs => $7)
         ELSE run_at
     END,
     last_error = $5,
