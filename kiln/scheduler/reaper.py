@@ -4,9 +4,11 @@ from uuid import UUID
 import asyncpg
 from pydantic import BaseModel
 
+from kiln.observability.metrics import DLQ_ACTIONS_TOTAL, JOBS_COMPLETED_TOTAL
 from kiln.queue.retry import compute_backoff_s, resolve_retry_params
 from kiln.queue.state import JobStatus, assert_transition
 from kiln.queue.wakeup import WakeupBus
+from kiln.store.repo_usage import increment_usage_daily
 from kiln.workflow.advance import on_workflow_job_terminal
 
 _SQL_DIR = Path(__file__).resolve().parent.parent / "store" / "sql"
@@ -42,6 +44,7 @@ async def reap_expired_leases(
         backoff_updates: list[tuple[UUID, UUID, float]] = []
         dlq_inserts: list[tuple[UUID, UUID, str, str]] = []
         dead_wf_jobs: list[tuple[UUID, UUID, UUID]] = []
+        usage_deltas: dict[UUID, list[int]] = {}
 
         for row in rows:
             wf_id: UUID | None = row["workflow_id"]
@@ -61,6 +64,9 @@ async def reap_expired_leases(
                     (job.org_id, job.attempt_id, job.id, "lease_expired", "lease expired")
                 )
 
+            counts = usage_deltas.setdefault(job.org_id, [0, 0])
+            counts[0] += 1
+
             if job.status == JobStatus.SCHEDULED:
                 base_s, cap_s = resolve_retry_params(
                     job_base_s=row["job_base_s"],
@@ -75,6 +81,7 @@ async def reap_expired_leases(
                 )
                 backoff_updates.append((job.org_id, job.id, backoff_s))
             elif job.status == JobStatus.DEAD:
+                counts[1] += 1
                 dlq_inserts.append((job.id, job.org_id, job.queue, "lease expired"))
                 if wf_id is not None:
                     dead_wf_jobs.append((job.org_id, job.id, wf_id))
@@ -95,6 +102,21 @@ async def reap_expired_leases(
                     step_status="failed",
                 )
             )
+        for delta_org_id in sorted(usage_deltas):
+            failed_count, dead_count = usage_deltas[delta_org_id]
+            await increment_usage_daily(
+                conn,
+                delta_org_id,
+                jobs_failed=failed_count,
+                jobs_dead=dead_count,
+            )
+
+    for job in reaped:
+        if job.status == JobStatus.DEAD:
+            JOBS_COMPLETED_TOTAL.labels(queue=job.queue, outcome="dead").inc()
+            DLQ_ACTIONS_TOTAL.labels(action="inserted").inc()
+        else:
+            JOBS_COMPLETED_TOTAL.labels(queue=job.queue, outcome="lease_expired").inc()
 
     if wakeup is not None and wake_targets:
         for org_id, queue in dict.fromkeys(wake_targets):

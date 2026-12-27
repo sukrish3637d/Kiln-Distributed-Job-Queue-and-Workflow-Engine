@@ -9,6 +9,7 @@ import asyncpg
 from pydantic import BaseModel, ConfigDict
 
 from kiln.queue.state import JobStatus, assert_transition, new_uuid7
+from kiln.store.repo_usage import increment_usage_daily
 from kiln.workflow.validate import ValidatedWorkflow
 
 _SQL_DIR = Path(__file__).resolve().parent / "sql"
@@ -82,12 +83,14 @@ class WorkflowRepository:
         *,
         org_id: UUID,
         validated: ValidatedWorkflow,
+        payload_meta: dict[str, Any] | None = None,
     ) -> tuple[WorkflowRecord, list[WorkflowStepRecord], list[str]]:
         """Insert a validated workflow, all step jobs, and all step edges in one transaction."""
         workflow_id = new_uuid7()
         definition = validated.definition
         wf_status: WorkflowStatusLiteral = "running" if validated.root_steps else "pending"
         definition_json = definition.model_dump(mode="json")
+        job_meta = dict(payload_meta) if payload_meta is not None else {}
 
         steps_by_key = {step.key: step for step in definition.steps}
         root_set = set(validated.root_steps)
@@ -123,6 +126,7 @@ class WorkflowRepository:
                     step.retry_cap_s,
                     workflow_id,
                     step.key,
+                    job_meta,
                 )
             )
             step_params.append(
@@ -252,11 +256,15 @@ class WorkflowRepository:
                 raise RuntimeError("cancel_workflow_row returned no row for locked workflow.")
 
             cancelled_jobs = await conn.fetch(_CANCEL_WORKFLOW_JOBS_SQL, org_id, workflow_id)
+            cancelled_now = 0
             for job_row in cancelled_jobs:
                 if str(job_row["status"]) == JobStatus.CANCELLED.value:
                     assert_transition(JobStatus.PENDING, JobStatus.CANCELLED)
+                    cancelled_now += 1
 
             await conn.execute(_CANCEL_WORKFLOW_STEPS_SQL, org_id, workflow_id)
+            if cancelled_now > 0:
+                await increment_usage_daily(conn, org_id, jobs_cancelled=cancelled_now)
 
         return CancelWorkflowResult(
             workflow=WorkflowRecord.model_validate(dict(wf_row)),

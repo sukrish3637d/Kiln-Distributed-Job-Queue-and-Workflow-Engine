@@ -1,9 +1,16 @@
 from typing import Annotated
 
 import asyncpg
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 
-from kiln.api.deps import get_queue_repo, get_wakeup, require_roles
+from kiln.api.deps import (
+    get_audit_repo,
+    get_cached_org_policies,
+    get_queue_repo,
+    get_usage_repo,
+    get_wakeup,
+    require_roles,
+)
 from kiln.api.errors import ProblemDetailError
 from kiln.api.schemas import (
     QueueCreateRequest,
@@ -12,8 +19,11 @@ from kiln.api.schemas import (
     QueueUpdateRequest,
 )
 from kiln.auth.keys import AuthContext, Role
+from kiln.observability.metrics import QUOTA_EXCEEDED_TOTAL
 from kiln.queue.wakeup import WakeupBus
+from kiln.store.repo_audit import AuditRepository
 from kiln.store.repo_queues import QueueRepository
+from kiln.store.repo_usage import UsageRepository
 
 router = APIRouter(prefix="/v1/queues", tags=["queues"])
 
@@ -34,11 +44,26 @@ async def list_queues(
     response_model=QueueResponse,
 )
 async def create_queue(
+    request: Request,
     body: QueueCreateRequest,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN))],
     queue_repo: Annotated[QueueRepository, Depends(get_queue_repo)],
+    usage_repo: Annotated[UsageRepository, Depends(get_usage_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
 ) -> QueueResponse:
     """Create a tenant queue configuration."""
+    policies = await get_cached_org_policies(request, auth.org_id, usage_repo)
+    if policies is not None:
+        queue_count = await usage_repo.count_org_queues(auth.org_id)
+        if queue_count >= policies.quota_max_queues:
+            QUOTA_EXCEEDED_TOTAL.labels(quota="queues").inc()
+            raise ProblemDetailError(
+                status_code=429,
+                title="Quota exceeded",
+                detail=f"Queue quota exceeded: {queue_count} >= {policies.quota_max_queues}.",
+                error_type="https://kiln.dev/problems/quota-exceeded",
+            )
+
     max_concurrency = body.max_concurrency if body.max_concurrency is not None else 100
     rate_limit = int(body.rate_limit_per_sec) if body.rate_limit_per_sec is not None else 1000
     try:
@@ -59,6 +84,16 @@ async def create_queue(
             title="Conflict",
             detail=f"Queue '{body.name}' already exists.",
         ) from exc
+
+    await audit_repo.record(
+        org_id=auth.org_id,
+        actor_key_id=auth.key_id,
+        actor_role=auth.role.value,
+        action="queue.created",
+        resource_type="queue",
+        resource_id=record.name,
+        metadata={"name": record.name},
+    )
     return QueueResponse.from_record(record)
 
 
@@ -68,6 +103,7 @@ async def update_queue(
     body: QueueUpdateRequest,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN))],
     queue_repo: Annotated[QueueRepository, Depends(get_queue_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
     wakeup: Annotated[WakeupBus | None, Depends(get_wakeup)],
 ) -> QueueResponse:
     """Update queue limits, pause flag, or retry backoff configuration."""
@@ -114,6 +150,15 @@ async def update_queue(
             detail=f"Queue '{name}' was not found.",
         )
 
+    await audit_repo.record(
+        org_id=auth.org_id,
+        actor_key_id=auth.key_id,
+        actor_role=auth.role.value,
+        action="queue.updated",
+        resource_type="queue",
+        resource_id=updated.name,
+        metadata={"name": updated.name, "fields": sorted(body.model_fields_set)},
+    )
     if existing.paused and not updated.paused and wakeup is not None:
         await wakeup.publish(auth.org_id, name)
 

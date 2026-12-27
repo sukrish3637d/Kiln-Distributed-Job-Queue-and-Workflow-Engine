@@ -9,4 +9,4 @@ WHERE org_id = $1
   AND current_attempt_id = $3
   AND worker_id = $5
   AND status = 'running'
-RETURNING id, status, workflow_id;
+RETURNING id, queue, status, workflow_id;

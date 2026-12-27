@@ -6,8 +6,18 @@ build-backend = "hatchling.build"
 name = "kiln-sdk"
 version = "0.3.0"
 description = "Async Python Client & Worker SDK for Kiln distributed job queue"
+readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
+keywords = ["kiln", "job-queue", "workflow", "dag", "grpc", "asyncio"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Distributed Computing",
+]
 dependencies = [
     "grpcio>=1.68.0",
     "httpx>=0.27.0",
@@ -16,6 +26,11 @@ dependencies = [
     "pydantic>=2.10.0",
     "structlog>=24.4.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sukrish3637d/Kiln-Distributed-Job-Queue-and-Workflow-Engine"
+Repository = "https://github.com/sukrish3637d/Kiln-Distributed-Job-Queue-and-Workflow-Engine"
+Issues = "https://github.com/sukrish3637d/Kiln-Distributed-Job-Queue-and-Workflow-Engine/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["kiln_sdk"]

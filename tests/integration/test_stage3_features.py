@@ -415,7 +415,13 @@ async def test_dag_workflow_cancellation_queued_and_running(
                 break
             await asyncio.sleep(0.1)
         else:
-            raise AssertionError("s1 step did not transition to cancelled via AckCancel")
+            job_dbg = (await client.get(f"/v1/jobs/{s1_job_id}", headers=headers)).json()
+            raise AssertionError(
+                f"s1 step did not transition to cancelled via AckCancel; "
+                f"wf={wf_now}, job_status={job_dbg.get('status')}, "
+                f"cancel_requested={job_dbg.get('cancel_requested')}, "
+                f"attempts={job_dbg.get('attempts')}"
+            )
 
         job_resp = await client.get(f"/v1/jobs/{s1_job_id}", headers=headers)
         assert job_resp.status_code == 200

@@ -21,7 +21,7 @@ VALUES (
     $4,
     $5,
     $6::jsonb,
-    '{}'::jsonb,
+    $13::jsonb,
     now(),
     $7,
     $8,

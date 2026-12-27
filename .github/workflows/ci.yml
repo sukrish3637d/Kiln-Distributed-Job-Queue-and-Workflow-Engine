@@ -30,6 +30,12 @@ jobs:
       - name: Run mypy
         run: uv run mypy kiln sdk/kiln_sdk
 
+      - name: Verify SQL tenant org_id scoping
+        run: uv run --no-sync python scripts/check_org_id_scoping.py
+
+      - name: Verify mypy strict typing on SQL check script
+        run: uv run --no-sync mypy --strict scripts/check_org_id_scoping.py
+
       - name: Run pytest
         env:
           PYTHONASYNCIODEBUG: "1"
@@ -40,3 +46,6 @@ jobs:
           uv run --no-sync kilnctl --help
           uv run --no-sync kilnctl wf --help
           uv run --no-sync kilnctl crons --help
+
+      - name: Smoke check kiln-sdk package build
+        run: uv build --no-sources --clear sdk

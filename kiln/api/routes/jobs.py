@@ -3,9 +3,17 @@ from typing import Annotated
 from uuid import UUID
 
 import orjson
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 
-from kiln.api.deps import get_job_repo, get_settings, get_wakeup, require_roles
+from kiln.api.deps import (
+    enforce_job_quotas,
+    get_audit_repo,
+    get_job_repo,
+    get_settings,
+    get_usage_repo,
+    get_wakeup,
+    require_roles,
+)
 from kiln.api.errors import ProblemDetailError
 from kiln.api.pagination import decode_cursor, encode_cursor
 from kiln.api.schemas import (
@@ -17,9 +25,18 @@ from kiln.api.schemas import (
 )
 from kiln.auth.keys import AuthContext, Role
 from kiln.config import Settings
+from kiln.observability.metrics import (
+    DLQ_ACTIONS_TOTAL,
+    JOB_WAIT_SECONDS,
+    JOBS_CLAIMED_TOTAL,
+    JOBS_ENQUEUED_TOTAL,
+)
+from kiln.observability.tracing import inject_trace_meta
 from kiln.queue.state import JobStatus
 from kiln.queue.wakeup import WakeupBus
+from kiln.store.repo_audit import AuditRepository
 from kiln.store.repo_jobs import JobRepository
+from kiln.store.repo_usage import UsageRepository
 
 router = APIRouter(tags=["jobs"])
 
@@ -30,11 +47,14 @@ router = APIRouter(tags=["jobs"])
     response_model=JobResponse,
 )
 async def enqueue_job(
+    request: Request,
     body: EnqueueJobRequest,
     response: Response,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN, Role.DEVELOPER))],
     settings: Annotated[Settings, Depends(get_settings)],
     job_repo: Annotated[JobRepository, Depends(get_job_repo)],
+    usage_repo: Annotated[UsageRepository, Depends(get_usage_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
     wakeup: Annotated[WakeupBus | None, Depends(get_wakeup)],
 ) -> JobResponse:
     """Enqueue a new job (201) or return an idempotent replay (200)."""
@@ -49,6 +69,17 @@ async def enqueue_job(
             ),
         )
 
+    if body.idempotency_key is not None:
+        existing = await job_repo.get_job_by_idempotency_key(auth.org_id, body.idempotency_key)
+        if existing is not None:
+            JOBS_ENQUEUED_TOTAL.labels(queue=existing.queue, replayed="true").inc()
+            response.status_code = status.HTTP_200_OK
+            response.headers["Kiln-Idempotent-Replay"] = "true"
+            return JobResponse.from_record(existing)
+
+    await enforce_job_quotas(request, auth.org_id, usage_repo, count=1)
+
+    traced_meta = inject_trace_meta(body.payload_meta)
     result = await job_repo.enqueue_job_with_replay(
         org_id=auth.org_id,
         queue=body.queue,
@@ -58,16 +89,28 @@ async def enqueue_job(
         run_at=body.run_at,
         max_attempts=body.max_attempts,
         timeout_s=body.timeout_s,
-        payload_meta=body.payload_meta,
+        payload_meta=traced_meta,
         retry_base_s=body.retry_base_s,
         retry_cap_s=body.retry_cap_s,
     )
 
     if result.replayed:
+        JOBS_ENQUEUED_TOTAL.labels(queue=result.job.queue, replayed="true").inc()
         response.status_code = status.HTTP_200_OK
         response.headers["Kiln-Idempotent-Replay"] = "true"
     else:
+        JOBS_ENQUEUED_TOTAL.labels(queue=result.job.queue, replayed="false").inc()
         response.status_code = status.HTTP_201_CREATED
+        await usage_repo.increment_daily(auth.org_id, jobs_enqueued=1)
+        await audit_repo.record(
+            org_id=auth.org_id,
+            actor_key_id=auth.key_id,
+            actor_role=auth.role.value,
+            action="job.enqueued",
+            resource_type="job",
+            resource_id=str(result.job.id),
+            metadata={"queue": result.job.queue, "priority": result.job.priority},
+        )
         if wakeup is not None and result.job.status == JobStatus.PENDING:
             await wakeup.publish(auth.org_id, result.job.queue)
 
@@ -134,6 +177,10 @@ async def claim_jobs(
         worker_id=body.worker_id,
         lease_seconds=body.lease_seconds,
     )
+    for job in jobs:
+        JOBS_CLAIMED_TOTAL.labels(queue=job.queue).inc()
+        wait_s = max(0.0, (job.updated_at - job.run_at).total_seconds())
+        JOB_WAIT_SECONDS.labels(queue=job.queue).observe(wait_s)
     return ClaimJobsResponse(jobs=jobs)
 
 
@@ -166,6 +213,7 @@ async def cancel_job(
     job_id: UUID,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN, Role.DEVELOPER))],
     job_repo: Annotated[JobRepository, Depends(get_job_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
 ) -> JobResponse:
     """Cancel a queued job or flag a running job for cooperative cancellation."""
     result = await job_repo.cancel_job(auth.org_id, job_id)
@@ -181,6 +229,16 @@ async def cancel_job(
             title="Conflict",
             detail=f"Job '{job_id}' is in terminal status '{result.job.status.value}'.",
         )
+    if result.outcome in ("cancelled", "cancel_requested"):
+        await audit_repo.record(
+            org_id=auth.org_id,
+            actor_key_id=auth.key_id,
+            actor_role=auth.role.value,
+            action="job.cancelled",
+            resource_type="job",
+            resource_id=str(result.job.id),
+            metadata={"outcome": result.outcome},
+        )
     return JobResponse.from_record(result.job)
 
 
@@ -192,6 +250,7 @@ async def retry_dead_job(
     job_id: UUID,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN, Role.DEVELOPER))],
     job_repo: Annotated[JobRepository, Depends(get_job_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
     wakeup: Annotated[WakeupBus | None, Depends(get_wakeup)],
 ) -> JobResponse:
     """Re-enqueue a dead job from the DLQ back to `pending`."""
@@ -210,6 +269,16 @@ async def retry_dead_job(
             detail="Only dead jobs can be retried.",
         )
 
+    DLQ_ACTIONS_TOTAL.labels(action="retried").inc()
+    await audit_repo.record(
+        org_id=auth.org_id,
+        actor_key_id=auth.key_id,
+        actor_role=auth.role.value,
+        action="job.retried",
+        resource_type="job",
+        resource_id=str(retried.id),
+        metadata={"queue": retried.queue},
+    )
     if wakeup is not None:
         await wakeup.publish(auth.org_id, retried.queue)
     return JobResponse.from_record(retried)

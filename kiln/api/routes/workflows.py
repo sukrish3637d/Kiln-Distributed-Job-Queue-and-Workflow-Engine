@@ -1,18 +1,31 @@
+from collections import Counter
 from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
 
 import orjson
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import ValidationError
 
-from kiln.api.deps import get_settings, get_wakeup, get_workflow_repo, require_roles
+from kiln.api.deps import (
+    enforce_job_quotas,
+    get_audit_repo,
+    get_settings,
+    get_usage_repo,
+    get_wakeup,
+    get_workflow_repo,
+    require_roles,
+)
 from kiln.api.errors import ProblemDetailError
 from kiln.api.pagination import decode_cursor, encode_cursor
 from kiln.api.schemas import WorkflowListResponse, WorkflowResponse, WorkflowStatus
 from kiln.auth.keys import AuthContext, Role
 from kiln.config import Settings
+from kiln.observability.metrics import JOBS_ENQUEUED_TOTAL
+from kiln.observability.tracing import inject_trace_meta
 from kiln.queue.wakeup import WakeupBus
+from kiln.store.repo_audit import AuditRepository
+from kiln.store.repo_usage import UsageRepository
 from kiln.store.repo_workflows import WorkflowRepository
 from kiln.workflow.conditions import ConditionError
 from kiln.workflow.validate import WorkflowValidationError, validate_workflow_definition
@@ -26,10 +39,13 @@ router = APIRouter(prefix="/v1/workflows", tags=["workflows"])
     response_model=WorkflowResponse,
 )
 async def submit_workflow(
+    request: Request,
     body: dict[str, Any],
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN, Role.DEVELOPER))],
     settings: Annotated[Settings, Depends(get_settings)],
     workflow_repo: Annotated[WorkflowRepository, Depends(get_workflow_repo)],
+    usage_repo: Annotated[UsageRepository, Depends(get_usage_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
     wakeup: Annotated[WakeupBus | None, Depends(get_wakeup)],
 ) -> WorkflowResponse:
     """Validate and submit a DAG workflow atomically."""
@@ -80,9 +96,30 @@ async def submit_workflow(
                 error_type="https://kiln.dev/problems/payload-too-large",
             )
 
+    await enforce_job_quotas(
+        request,
+        auth.org_id,
+        usage_repo,
+        count=len(validated.definition.steps),
+    )
+
+    traced_meta = inject_trace_meta()
     workflow, steps, root_queues = await workflow_repo.submit_workflow(
         org_id=auth.org_id,
         validated=validated,
+        payload_meta=traced_meta,
+    )
+    for queue_name, step_count in Counter(s.queue for s in validated.definition.steps).items():
+        JOBS_ENQUEUED_TOTAL.labels(queue=queue_name, replayed="false").inc(step_count)
+    await usage_repo.increment_daily(auth.org_id, jobs_enqueued=workflow.total_steps)
+    await audit_repo.record(
+        org_id=auth.org_id,
+        actor_key_id=auth.key_id,
+        actor_role=auth.role.value,
+        action="workflow.submitted",
+        resource_type="workflow",
+        resource_id=str(workflow.id),
+        metadata={"name": workflow.name, "total_steps": workflow.total_steps},
     )
 
     if wakeup is not None:
@@ -149,6 +186,7 @@ async def cancel_workflow(
     workflow_id: UUID,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN, Role.DEVELOPER))],
     workflow_repo: Annotated[WorkflowRepository, Depends(get_workflow_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
 ) -> WorkflowResponse:
     """Cancel an active workflow and all queued/running steps."""
     result = await workflow_repo.cancel_workflow(auth.org_id, workflow_id)
@@ -163,6 +201,16 @@ async def cancel_workflow(
             status_code=409,
             title="Conflict",
             detail=f"Workflow '{workflow_id}' is in terminal status '{result.workflow.status}'.",
+        )
+    if result.outcome == "cancelled":
+        await audit_repo.record(
+            org_id=auth.org_id,
+            actor_key_id=auth.key_id,
+            actor_role=auth.role.value,
+            action="workflow.cancelled",
+            resource_type="workflow",
+            resource_id=str(result.workflow.id),
+            metadata={"name": result.workflow.name},
         )
     steps = await workflow_repo.get_workflow_steps(auth.org_id, workflow_id)
     return WorkflowResponse.from_record(result.workflow, steps=steps)

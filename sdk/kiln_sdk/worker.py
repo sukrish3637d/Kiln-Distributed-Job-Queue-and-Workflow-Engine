@@ -18,7 +18,45 @@ from kiln_sdk.context import JobContext, JobHandler
 from kiln_sdk.exceptions import Permanent, Retry
 from kiln_sdk.models import ClaimedJob
 
+try:
+    from opentelemetry import propagate as _otel_propagate
+    from opentelemetry import trace as _otel_trace
+
+    _HAS_OTEL = True
+except ImportError:  # pragma: no cover
+    _HAS_OTEL = False
+
 _logger = structlog.get_logger(__name__)
+
+
+def _start_job_span(job: ClaimedJob) -> contextlib.AbstractContextManager[Any]:
+    if not _HAS_OTEL:
+        return contextlib.nullcontext()
+    carrier: dict[str, str] = {
+        str(k): str(v)
+        for k, v in job.payload_meta.items()
+        if k in ("traceparent", "tracestate") and isinstance(v, str) and v
+    }
+    parent_ctx = _otel_propagate.extract(carrier)
+    tracer = _otel_trace.get_tracer("kiln_sdk.worker")
+    return tracer.start_as_current_span(
+        "kiln.job.execute",
+        context=parent_ctx,
+        kind=_otel_trace.SpanKind.CONSUMER,
+        attributes={
+            "kiln.job_id": job.job_id,
+            "kiln.attempt_id": job.attempt_id,
+            "kiln.queue": job.queue,
+            "kiln.attempt_no": job.attempts,
+        },
+    )
+
+
+def _record_span_error(span: Any, exc: BaseException) -> None:
+    if not _HAS_OTEL or span is None:
+        return
+    span.record_exception(exc)
+    span.set_status(_otel_trace.Status(_otel_trace.StatusCode.ERROR, str(exc)))
 
 
 @dataclass(slots=True)
@@ -111,7 +149,13 @@ class Worker:
 
     @property
     def _metadata(self) -> tuple[tuple[str, str], ...]:
-        return (("authorization", f"Bearer {self._api_key}"),)
+        items: list[tuple[str, str]] = [("authorization", f"Bearer {self._api_key}")]
+        if _HAS_OTEL:
+            carrier: dict[str, str] = {}
+            _otel_propagate.inject(carrier)
+            for key, value in carrier.items():
+                items.append((key.lower(), value))
+        return tuple(items)
 
     def handle(self, queue: str) -> Any:
         """Register an async job handler coroutine for `queue`."""
@@ -229,6 +273,8 @@ class Worker:
                 if await _wait_interruptible(hb_stop, self._heartbeat_interval_s):
                     break
                 for attempt_id, item in list(self._active.items()):
+                    if item.ctx.cancelled.is_set():
+                        continue
                     await call.write(
                         dispatcher_pb2.HeartbeatRequest(
                             worker_id=self._worker_id,
@@ -249,24 +295,26 @@ class Worker:
 
         if resp.accepted and not resp.stale:
             item.ctx.mark_lease_extended(self._lease_s)
-            if resp.cancel_requested:
+            if resp.cancel_requested and not item.ctx.cancelled.is_set():
                 item.ctx.request_cancel("cancel_requested")
                 item.task.cancel()
             return
 
         if resp.cancel_requested:
-            item.ctx.request_cancel("cancel_requested")
-            item.task.cancel()
+            if not item.ctx.cancelled.is_set():
+                item.ctx.request_cancel("cancel_requested")
+                item.task.cancel()
             return
 
-        item.ctx.request_cancel("lease_lost")
-        _logger.warning(
-            "heartbeat_lease_lost",
-            job_id=str(resp.job_id),
-            attempt_id=attempt_id,
-            reason=str(resp.reason),
-        )
-        item.task.cancel()
+        if not item.ctx.cancelled.is_set():
+            item.ctx.request_cancel("lease_lost")
+            _logger.warning(
+                "heartbeat_lease_lost",
+                job_id=str(resp.job_id),
+                attempt_id=attempt_id,
+                reason=str(resp.reason),
+            )
+            item.task.cancel()
 
     async def _acquire_slots(
         self,
@@ -384,69 +432,75 @@ class Worker:
     ) -> None:
         handler = self._handlers[job.queue]
         try:
-            try:
-                async with asyncio.timeout(job.timeout_s):
-                    result = await handler(ctx, job)
-            except asyncio.CancelledError:
-                if ctx.cancel_reason == "lease_lost":
-                    _logger.warning(
-                        "job_cancelled_lease_lost",
-                        job_id=job.job_id,
-                        attempt_id=job.attempt_id,
-                    )
-                    return
-                if ctx.cancel_reason == "shutdown":
+            with _start_job_span(job) as span:
+                try:
+                    async with asyncio.timeout(job.timeout_s):
+                        result = await handler(ctx, job)
+                except asyncio.CancelledError as exc:
+                    _record_span_error(span, exc)
+                    if ctx.cancel_reason == "lease_lost":
+                        _logger.warning(
+                            "job_cancelled_lease_lost",
+                            job_id=job.job_id,
+                            attempt_id=job.attempt_id,
+                        )
+                        return
+                    if ctx.cancel_reason == "shutdown":
+                        await self._safe_fail(
+                            stub,
+                            job,
+                            error="worker shutting down",
+                            retryable=True,
+                        )
+                        return
+                    if ctx.cancel_reason == "cancel_requested":
+                        await self._safe_ack_cancel(
+                            stub,
+                            job,
+                            reason="cancel_requested",
+                        )
+                        return
+                    raise
+                except Permanent as exc:
+                    _record_span_error(span, exc)
                     await self._safe_fail(
                         stub,
                         job,
-                        error="worker shutting down",
+                        error=str(exc) or "permanent failure",
+                        retryable=False,
+                    )
+                    return
+                except Retry as exc:
+                    _record_span_error(span, exc)
+                    retry_after_s: int | None = None
+                    if exc.after is not None:
+                        retry_after_s = min(2_147_483_647, math.ceil(exc.after))
+                    await self._safe_fail(
+                        stub,
+                        job,
+                        error=str(exc) or "retry requested",
+                        retryable=True,
+                        retry_after_s=retry_after_s,
+                    )
+                    return
+                except TimeoutError as exc:
+                    _record_span_error(span, exc)
+                    ctx.request_cancel("timeout")
+                    await self._safe_fail(
+                        stub,
+                        job,
+                        error=f"job timed out after {job.timeout_s}s",
                         retryable=True,
                     )
                     return
-                if ctx.cancel_reason == "cancel_requested":
-                    await self._safe_ack_cancel(
-                        stub,
-                        job,
-                        reason="cancel_requested",
-                    )
+                except Exception as exc:
+                    _record_span_error(span, exc)
+                    tb = traceback.format_exc()[:8000]
+                    await self._safe_fail(stub, job, error=tb, retryable=True)
                     return
-                raise
-            except Permanent as exc:
-                await self._safe_fail(
-                    stub,
-                    job,
-                    error=str(exc) or "permanent failure",
-                    retryable=False,
-                )
-                return
-            except Retry as exc:
-                retry_after_s: int | None = None
-                if exc.after is not None:
-                    retry_after_s = min(2_147_483_647, math.ceil(exc.after))
-                await self._safe_fail(
-                    stub,
-                    job,
-                    error=str(exc) or "retry requested",
-                    retryable=True,
-                    retry_after_s=retry_after_s,
-                )
-                return
-            except TimeoutError:
-                ctx.request_cancel("timeout")
-                await self._safe_fail(
-                    stub,
-                    job,
-                    error=f"job timed out after {job.timeout_s}s",
-                    retryable=True,
-                )
-                return
-            except Exception:
-                tb = traceback.format_exc()[:8000]
-                await self._safe_fail(stub, job, error=tb, retryable=True)
-                return
 
-            result_json = b"" if result is None else orjson.dumps(result)
-            await self._safe_complete(stub, job, result_json)
+                result_json = b"" if result is None else orjson.dumps(result)
+                await self._safe_complete(stub, job, result_json)
         finally:
             self._active.pop(job.attempt_id, None)
             sem.release()

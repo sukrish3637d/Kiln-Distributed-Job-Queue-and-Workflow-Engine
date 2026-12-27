@@ -7,6 +7,9 @@ import redis.asyncio as aioredis
 import structlog
 from redis.exceptions import RedisError
 
+from kiln.observability.metrics import WAKEUP_DEGRADED_TOTAL
+from kiln.observability.tracing import get_tracer
+
 _logger = structlog.get_logger(__name__)
 
 
@@ -30,15 +33,21 @@ class WakeupBus:
     async def publish(self, org_id: UUID, queue: str) -> None:
         """Publish a wake-up signal for `(org_id, queue)`, ignoring Redis errors."""
         channel = channel_name(org_id, queue)
-        try:
-            await self._redis.publish(channel, "1")
-        except (RedisError, OSError, TimeoutError) as exc:
-            _logger.warning(
-                "wakeup_publish_failed",
-                org_id=str(org_id),
-                queue=queue,
-                error=str(exc),
-            )
+        tracer = get_tracer("kiln.wakeup")
+        with tracer.start_as_current_span(
+            "redis.wakeup.publish",
+            attributes={"kiln.org_id": str(org_id), "kiln.queue": queue},
+        ):
+            try:
+                await self._redis.publish(channel, "1")
+            except (RedisError, OSError, TimeoutError) as exc:
+                WAKEUP_DEGRADED_TOTAL.inc()
+                _logger.warning(
+                    "wakeup_publish_failed",
+                    org_id=str(org_id),
+                    queue=queue,
+                    error=str(exc),
+                )
 
     async def wait_for_wake(
         self,
@@ -71,6 +80,7 @@ class WakeupBus:
                 if message is not None and message.get("type") == "message":
                     return
         except (RedisError, OSError, TimeoutError) as exc:
+            WAKEUP_DEGRADED_TOTAL.inc()
             _logger.warning(
                 "wakeup_subscribe_failed",
                 org_id=str(org_id),

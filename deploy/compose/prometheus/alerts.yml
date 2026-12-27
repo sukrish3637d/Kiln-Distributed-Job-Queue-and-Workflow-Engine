@@ -1,0 +1,100 @@
+groups:
+  - name: kiln-core-alerts
+    rules:
+      - alert: KilnServiceDown
+        expr: up{job=~"kiln-.*"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kiln scrape target {{ $labels.job }} is down"
+          description: "Prometheus failed to scrape {{ $labels.job }} ({{ $labels.instance }}) for 2 minutes."
+
+      - alert: KilnHighHttpErrorRate
+        expr: >
+          (sum(rate(kiln_http_requests_total{status_class="5xx"}[5m]))
+          / sum(rate(kiln_http_requests_total[5m]))) > 0.05
+          and sum(rate(kiln_http_requests_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kiln API HTTP 5xx error rate above 5%"
+          description: "HTTP 5xx ratio exceeded 5% over the last 5 minutes."
+
+      - alert: KilnHighHttpLatencyP99
+        expr: >
+          histogram_quantile(
+            0.99,
+            sum(rate(kiln_http_request_duration_seconds_bucket[5m])) by (le)
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kiln API HTTP p99 latency above 500ms"
+          description: "API request p99 latency exceeded 0.5s over 5 minutes."
+
+      - alert: KilnEventLoopLagHigh
+        expr: >
+          max(kiln_event_loop_lag_last_seconds) > 0.25
+          or histogram_quantile(
+            0.95,
+            sum(rate(kiln_event_loop_lag_seconds_bucket[2m])) by (le)
+          ) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kiln asyncio event loop lag is elevated"
+          description: "Event loop lag exceeded threshold (last > 250ms or p95 > 100ms) for 2 minutes."
+
+      - alert: KilnRateLimitDegraded
+        expr: increase(kiln_ratelimit_degraded_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kiln rate limiter operating in Redis-degraded fallback mode"
+          description: "One or more rate-limit checks fell back from Redis in the last 5 minutes."
+
+      - alert: KilnWakeupDegraded
+        expr: increase(kiln_wakeup_degraded_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kiln wake-up pub/sub bus degraded (Redis unavailable)"
+          description: "WakeupBus experienced Redis publish/subscribe errors in the last 5 minutes."
+
+      - alert: KilnNoSchedulerLeader
+        expr: max(kiln_scheduler_is_leader) < 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No active Kiln scheduler leader"
+          description: "No scheduler instance holds the PostgreSQL advisory leader lock."
+
+      - alert: KilnMultipleSchedulerLeaders
+        expr: sum(kiln_scheduler_is_leader) > 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Multiple Kiln scheduler leaders detected"
+          description: "Split-brain condition: more than one scheduler reports kiln_scheduler_is_leader == 1."
+
+      - alert: KilnSchedulerSweepErrors
+        expr: increase(kiln_scheduler_sweep_total{status="error"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kiln scheduler sweep errors detected"
+          description: "Scheduler loop {{ $labels.loop }} recorded errors in the last 5 minutes."
+
+      - alert: KilnHighDeadLetterRate
+        expr: increase(kiln_dlq_actions_total{action="inserted"}[10m]) > 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "High dead-letter queue insertion rate"
+          description: "More than 10 jobs were dead-lettered in the last 10 minutes."

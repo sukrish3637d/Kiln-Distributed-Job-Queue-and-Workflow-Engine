@@ -37,3 +37,18 @@ class Settings(BaseSettings):
     idem_cleanup_interval_s: float = 3600.0
     idem_retention_days: int = 7
     idem_cleanup_batch_size: int = 1000
+    auth_cache_ttl_s: float = 30.0
+    auth_cache_max_size: int = 4096
+    api_key_touch_interval_s: float = 60.0
+    rate_limit_enabled: bool = True
+    rate_limit_local_fallback: bool = True
+
+    log_json: bool = True
+    log_level: str = "INFO"
+    metrics_enabled: bool = True
+    metrics_port_dispatch: int = 9101
+    metrics_port_scheduler: int = 9102
+    event_loop_lag_interval_s: float = 0.5
+    otel_enabled: bool = False
+    otel_exporter_otlp_endpoint: str = "http://localhost:4317"
+    otel_service_name: str = "kiln"

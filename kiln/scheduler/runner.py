@@ -1,12 +1,23 @@
 import asyncio
 import contextlib
 import signal
+import time
 from collections.abc import Awaitable, Callable
 
 import asyncpg
 import structlog
 
 from kiln.config import Settings
+from kiln.observability.logging import configure_logging
+from kiln.observability.metrics import (
+    SCHEDULER_IS_LEADER,
+    SCHEDULER_ITEMS_PROCESSED_TOTAL,
+    SCHEDULER_SWEEP_DURATION_SECONDS,
+    SCHEDULER_SWEEP_TOTAL,
+    monitor_event_loop_lag,
+    start_metrics_http_server,
+)
+from kiln.observability.tracing import init_tracing, shutdown_tracing
 from kiln.queue.wakeup import WakeupBus
 from kiln.scheduler.cleanup import cleanup_expired_idempotency_keys
 from kiln.scheduler.cron import fire_due_crons
@@ -128,10 +139,19 @@ class SchedulerRunner:
     ) -> None:
         while not stop_event.is_set():
             processed = 0
+            start_t = time.monotonic()
+            sweep_status = "ok"
             try:
                 processed = await tick()
             except Exception as exc:
+                sweep_status = "error"
                 _logger.exception(f"scheduler_{name}_failed", error=str(exc))
+            finally:
+                elapsed = max(0.0, time.monotonic() - start_t)
+                SCHEDULER_SWEEP_DURATION_SECONDS.labels(loop=name).observe(elapsed)
+                SCHEDULER_SWEEP_TOTAL.labels(loop=name, status=sweep_status).inc()
+                if processed > 0:
+                    SCHEDULER_ITEMS_PROCESSED_TOTAL.labels(loop=name).inc(processed)
 
             if processed >= batch_size and batch_size > 0:
                 await asyncio.sleep(0)
@@ -210,13 +230,19 @@ class SchedulerRunner:
     async def run(self, stop_event: asyncio.Event) -> None:
         """Run scheduler loops (directly or gated behind `LeaderElector`) until `stop_event`."""
         if self._leader_elector is None:
-            await self._run_active_loops(stop_event)
+            SCHEDULER_IS_LEADER.set(1)
+            try:
+                await self._run_active_loops(stop_event)
+            finally:
+                SCHEDULER_IS_LEADER.set(0)
             return
 
         elector = self._leader_elector
+        SCHEDULER_IS_LEADER.set(0)
         try:
             while not stop_event.is_set():
                 if not await elector.try_acquire():
+                    SCHEDULER_IS_LEADER.set(0)
                     try:
                         await asyncio.wait_for(
                             stop_event.wait(),
@@ -226,6 +252,7 @@ class SchedulerRunner:
                     except TimeoutError:
                         continue
 
+                SCHEDULER_IS_LEADER.set(1)
                 term_stop = asyncio.Event()
                 forward_task = asyncio.create_task(self._forward_stop(stop_event, term_stop))
                 try:
@@ -234,18 +261,33 @@ class SchedulerRunner:
                         self._leader_health_loop(elector, term_stop),
                     )
                 finally:
+                    SCHEDULER_IS_LEADER.set(0)
                     term_stop.set()
                     forward_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await forward_task
                     await elector.release()
         finally:
+            SCHEDULER_IS_LEADER.set(0)
             await elector.release()
 
 
 async def serve(settings: Settings | None = None) -> None:
     """Run the scheduler process with advisory-lock leader election until SIGINT/SIGTERM."""
     resolved_settings = settings if settings is not None else Settings()
+    configure_logging(
+        service="kiln-scheduler",
+        json_logs=resolved_settings.log_json,
+        level=resolved_settings.log_level,
+    )
+    if resolved_settings.metrics_enabled:
+        start_metrics_http_server(resolved_settings.metrics_port_scheduler)
+    tracer_provider = init_tracing(
+        service_name=f"{resolved_settings.otel_service_name}-scheduler",
+        enabled=resolved_settings.otel_enabled,
+        otlp_endpoint=resolved_settings.otel_exporter_otlp_endpoint,
+    )
+
     pool = await create_pool(resolved_settings)
     wakeup = WakeupBus(
         resolved_settings.redis_url,
@@ -266,6 +308,12 @@ async def serve(settings: Settings | None = None) -> None:
 
     stop_event = asyncio.Event()
     _install_signal_handlers(asyncio.get_running_loop(), stop_event)
+    lag_task = asyncio.create_task(
+        monitor_event_loop_lag(
+            stop_event,
+            interval_s=resolved_settings.event_loop_lag_interval_s,
+        )
+    )
 
     _logger.info(
         "scheduler_started",
@@ -279,8 +327,12 @@ async def serve(settings: Settings | None = None) -> None:
         await runner.run(stop_event)
     finally:
         _logger.info("scheduler_stopping")
+        stop_event.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await lag_task
         await wakeup.close()
         await pool.close()
+        shutdown_tracing(tracer_provider)
 
 
 def main() -> None:

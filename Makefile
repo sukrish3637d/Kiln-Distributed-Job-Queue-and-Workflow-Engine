@@ -1,6 +1,6 @@
 COMPOSE_FILE := deploy/compose/docker-compose.yml
 
-.PHONY: install up down logs migrate migrate-check proto run run-dispatch run-scheduler lint test
+.PHONY: install up down logs migrate migrate-check proto run run-dispatch run-scheduler lint test build-sdk
 
 install:
 	uv sync
@@ -40,3 +40,6 @@ lint:
 
 test:
 	uv run pytest -v
+
+build-sdk:
+	uv build --no-sources --clear sdk

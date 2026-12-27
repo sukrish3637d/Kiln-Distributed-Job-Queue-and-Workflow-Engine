@@ -4,9 +4,16 @@ from uuid import UUID
 
 import asyncpg
 import orjson
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 
-from kiln.api.deps import get_cron_repo, get_settings, require_roles
+from kiln.api.deps import (
+    get_audit_repo,
+    get_cached_org_policies,
+    get_cron_repo,
+    get_settings,
+    get_usage_repo,
+    require_roles,
+)
 from kiln.api.errors import ProblemDetailError
 from kiln.api.pagination import decode_cursor, encode_cursor
 from kiln.api.schemas import (
@@ -17,8 +24,11 @@ from kiln.api.schemas import (
 )
 from kiln.auth.keys import AuthContext, Role
 from kiln.config import Settings
+from kiln.observability.metrics import QUOTA_EXCEEDED_TOTAL
 from kiln.scheduler.cron_expr import next_run_after, parse_timezone, validate_cron_expr
+from kiln.store.repo_audit import AuditRepository
 from kiln.store.repo_crons import UNSET, CronRepository
+from kiln.store.repo_usage import UsageRepository
 
 router = APIRouter(prefix="/v1/crons", tags=["crons"])
 
@@ -94,10 +104,13 @@ async def get_cron(
     response_model=CronResponse,
 )
 async def create_cron(
+    request: Request,
     body: CronCreateRequest,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN))],
     settings: Annotated[Settings, Depends(get_settings)],
     cron_repo: Annotated[CronRepository, Depends(get_cron_repo)],
+    usage_repo: Annotated[UsageRepository, Depends(get_usage_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
 ) -> CronResponse:
     """Create a new cron schedule."""
     payload_bytes = len(orjson.dumps(body.payload))
@@ -124,6 +137,18 @@ async def create_cron(
             error_type=_CRON_PROBLEM_TYPE,
         ) from exc
 
+    policies = await get_cached_org_policies(request, auth.org_id, usage_repo)
+    if policies is not None:
+        cron_count = await usage_repo.count_org_crons(auth.org_id)
+        if cron_count >= policies.quota_max_crons:
+            QUOTA_EXCEEDED_TOTAL.labels(quota="crons").inc()
+            raise ProblemDetailError(
+                status_code=429,
+                title="Quota exceeded",
+                detail=f"Cron quota exceeded: {cron_count} >= {policies.quota_max_crons}.",
+                error_type="https://kiln.dev/problems/quota-exceeded",
+            )
+
     try:
         record = await cron_repo.create_cron(
             org_id=auth.org_id,
@@ -148,6 +173,15 @@ async def create_cron(
             detail=f"Cron '{body.name}' already exists.",
         ) from exc
 
+    await audit_repo.record(
+        org_id=auth.org_id,
+        actor_key_id=auth.key_id,
+        actor_role=auth.role.value,
+        action="cron.created",
+        resource_type="cron",
+        resource_id=str(record.id),
+        metadata={"name": record.name, "queue": record.queue, "cron_expr": record.cron_expr},
+    )
     return CronResponse.from_record(record)
 
 
@@ -158,6 +192,7 @@ async def update_cron(
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN))],
     settings: Annotated[Settings, Depends(get_settings)],
     cron_repo: Annotated[CronRepository, Depends(get_cron_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
 ) -> CronResponse:
     """Partially update a cron schedule within the caller's organization."""
     existing = await cron_repo.get_cron(auth.org_id, cron_id)
@@ -252,6 +287,15 @@ async def update_cron(
             title="Not Found",
             detail=f"Cron '{cron_id}' was not found.",
         )
+    await audit_repo.record(
+        org_id=auth.org_id,
+        actor_key_id=auth.key_id,
+        actor_role=auth.role.value,
+        action="cron.updated",
+        resource_type="cron",
+        resource_id=str(updated.id),
+        metadata={"fields": sorted(fields_set)},
+    )
     return CronResponse.from_record(updated)
 
 
@@ -260,6 +304,7 @@ async def delete_cron(
     cron_id: UUID,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN))],
     cron_repo: Annotated[CronRepository, Depends(get_cron_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
 ) -> Response:
     """Delete a cron schedule within the caller's organization."""
     deleted = await cron_repo.delete_cron(auth.org_id, cron_id)
@@ -269,4 +314,13 @@ async def delete_cron(
             title="Not Found",
             detail=f"Cron '{cron_id}' was not found.",
         )
+    await audit_repo.record(
+        org_id=auth.org_id,
+        actor_key_id=auth.key_id,
+        actor_role=auth.role.value,
+        action="cron.deleted",
+        resource_type="cron",
+        resource_id=str(cron_id),
+        metadata={},
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

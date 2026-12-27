@@ -1,15 +1,18 @@
 import math
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
+from kiln.auth.keys import Role
 from kiln.queue.state import JobStatus
+from kiln.store.repo_audit import AuditLogRecord
 from kiln.store.repo_crons import CronRecord
 from kiln.store.repo_jobs import DeadLetterRecord, JobAttemptRecord, JobRecord
-from kiln.store.repo_orgs import OrgRecord
+from kiln.store.repo_orgs import ApiKeySummary, OrgRecord
 from kiln.store.repo_queues import QueueRecord, QueueStats
+from kiln.store.repo_usage import DailyUsageRecord, OrgPolicies
 from kiln.store.repo_workers import WorkerRecord
 from kiln.store.repo_workflows import WorkflowRecord, WorkflowStepRecord
 
@@ -558,4 +561,167 @@ class CronListResponse(BaseModel):
     """Paginated list of cron schedules."""
 
     items: list[CronResponse]
+    next_cursor: str | None = None
+
+
+class ApiKeyCreateRequest(BaseModel):
+    """Request payload for creating an organization API key."""
+
+    role: str = Field(min_length=1, max_length=32)
+
+
+class ApiKeySummaryResponse(BaseModel):
+    """API representation of an API key without any secret or hash material."""
+
+    id: UUID
+    org_id: UUID
+    prefix: str
+    role: Role
+    last_used_at: datetime | None = None
+    revoked_at: datetime | None = None
+    created_at: datetime
+
+    @classmethod
+    def from_record(cls, record: ApiKeySummary) -> "ApiKeySummaryResponse":
+        return cls(
+            id=record.id,
+            org_id=record.org_id,
+            prefix=record.prefix,
+            role=record.role,
+            last_used_at=record.last_used_at,
+            revoked_at=record.revoked_at,
+            created_at=record.created_at,
+        )
+
+
+class ApiKeyCreatedResponse(ApiKeySummaryResponse):
+    """One-time response returned when creating an API key."""
+
+    api_key: str
+
+
+class DailyUsageResponse(BaseModel):
+    """Daily usage counters for a single UTC calendar day."""
+
+    day: date
+    jobs_enqueued: int
+    jobs_succeeded: int
+    jobs_failed: int
+    jobs_dead: int
+    jobs_cancelled: int
+    api_requests: int
+    rate_limited_requests: int
+    updated_at: datetime | None = None
+
+    @classmethod
+    def from_record(cls, record: DailyUsageRecord) -> "DailyUsageResponse":
+        return cls(
+            day=record.day,
+            jobs_enqueued=record.jobs_enqueued,
+            jobs_succeeded=record.jobs_succeeded,
+            jobs_failed=record.jobs_failed,
+            jobs_dead=record.jobs_dead,
+            jobs_cancelled=record.jobs_cancelled,
+            api_requests=record.api_requests,
+            rate_limited_requests=record.rate_limited_requests,
+            updated_at=record.updated_at,
+        )
+
+    @classmethod
+    def empty_for_day(cls, day: date) -> "DailyUsageResponse":
+        return cls(
+            day=day,
+            jobs_enqueued=0,
+            jobs_succeeded=0,
+            jobs_failed=0,
+            jobs_dead=0,
+            jobs_cancelled=0,
+            api_requests=0,
+            rate_limited_requests=0,
+            updated_at=None,
+        )
+
+
+class OrgQuotasResponse(BaseModel):
+    """Rate-limit and quota settings for an organization."""
+
+    rate_limit_rps: float
+    rate_limit_burst: int
+    quota_max_daily_jobs: int
+    quota_max_active_jobs: int
+    quota_max_queues: int
+    quota_max_crons: int
+
+    @classmethod
+    def from_policies(cls, policies: OrgPolicies) -> "OrgQuotasResponse":
+        return cls(
+            rate_limit_rps=policies.rate_limit_rps,
+            rate_limit_burst=policies.rate_limit_burst,
+            quota_max_daily_jobs=policies.quota_max_daily_jobs,
+            quota_max_active_jobs=policies.quota_max_active_jobs,
+            quota_max_queues=policies.quota_max_queues,
+            quota_max_crons=policies.quota_max_crons,
+        )
+
+
+class OrgQuotasUpdateRequest(BaseModel):
+    """Partial update payload for organization rate-limit and quota policies."""
+
+    rate_limit_rps: float | None = Field(default=None, gt=0)
+    rate_limit_burst: int | None = Field(default=None, ge=1)
+    quota_max_daily_jobs: int | None = Field(default=None, ge=1)
+    quota_max_active_jobs: int | None = Field(default=None, ge=1)
+    quota_max_queues: int | None = Field(default=None, ge=1)
+    quota_max_crons: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_finite(self) -> "OrgQuotasUpdateRequest":
+        if self.rate_limit_rps is not None and not math.isfinite(self.rate_limit_rps):
+            raise ValueError("rate_limit_rps must be finite.")
+        return self
+
+
+class OrgUsageResponse(BaseModel):
+    """Organization usage summary across today, history, live resources, and quotas."""
+
+    today: DailyUsageResponse
+    days: list[DailyUsageResponse]
+    current_active_jobs: int
+    current_queues: int
+    current_crons: int
+    quotas: OrgQuotasResponse
+
+
+class AuditLogResponse(BaseModel):
+    """API representation of an immutable organization audit event."""
+
+    id: UUID
+    org_id: UUID
+    actor_key_id: UUID | None = None
+    actor_role: str
+    action: str
+    resource_type: str
+    resource_id: str | None = None
+    metadata: dict[str, Any]
+    created_at: datetime
+
+    @classmethod
+    def from_record(cls, record: AuditLogRecord) -> "AuditLogResponse":
+        return cls(
+            id=record.id,
+            org_id=record.org_id,
+            actor_key_id=record.actor_key_id,
+            actor_role=record.actor_role,
+            action=record.action,
+            resource_type=record.resource_type,
+            resource_id=record.resource_id,
+            metadata=record.metadata,
+            created_at=record.created_at,
+        )
+
+
+class AuditLogListResponse(BaseModel):
+    """Paginated list of audit log entries."""
+
+    items: list[AuditLogResponse]
     next_cursor: str | None = None

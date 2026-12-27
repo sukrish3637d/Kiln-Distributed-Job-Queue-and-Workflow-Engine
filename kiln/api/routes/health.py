@@ -1,10 +1,11 @@
 from typing import Annotated
 
 import asyncpg
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 
 from kiln.api.deps import get_pool
 from kiln.api.errors import ProblemDetailError
+from kiln.observability.metrics import metrics_response
 
 router = APIRouter(tags=["health"])
 
@@ -28,3 +29,9 @@ async def readyz(pool: Annotated[asyncpg.Pool, Depends(get_pool)]) -> dict[str, 
             detail="Database connectivity check failed.",
         ) from exc
     return {"status": "ready"}
+
+
+@router.get("/metrics")
+async def metrics() -> Response:
+    """Prometheus scrape endpoint exposing process-wide Kiln metrics."""
+    return metrics_response()

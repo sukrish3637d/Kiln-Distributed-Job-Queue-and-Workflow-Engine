@@ -4,7 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 
-from kiln.api.deps import get_job_repo, require_roles
+from kiln.api.deps import get_audit_repo, get_job_repo, require_roles
 from kiln.api.errors import ProblemDetailError
 from kiln.api.pagination import decode_cursor, encode_cursor
 from kiln.api.schemas import (
@@ -14,6 +14,8 @@ from kiln.api.schemas import (
     JobResponse,
 )
 from kiln.auth.keys import AuthContext, Role
+from kiln.observability.metrics import DLQ_ACTIONS_TOTAL
+from kiln.store.repo_audit import AuditRepository
 from kiln.store.repo_jobs import JobRepository
 
 router = APIRouter(prefix="/v1/dlq", tags=["dlq"])
@@ -96,6 +98,7 @@ async def discard_dead_letter(
     job_id: UUID,
     auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN, Role.DEVELOPER))],
     job_repo: Annotated[JobRepository, Depends(get_job_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
 ) -> DeadLetterResponse:
     """Soft-discard an active dead-letter entry."""
     discarded = await job_repo.discard_dead_letter(auth.org_id, job_id)
@@ -113,4 +116,14 @@ async def discard_dead_letter(
             detail=f"Dead-letter entry for job '{job_id}' was already retried or discarded.",
         )
 
+    DLQ_ACTIONS_TOTAL.labels(action="discarded").inc()
+    await audit_repo.record(
+        org_id=auth.org_id,
+        actor_key_id=auth.key_id,
+        actor_role=auth.role.value,
+        action="dlq.discarded",
+        resource_type="job",
+        resource_id=str(discarded.job_id),
+        metadata={"queue": discarded.queue},
+    )
     return DeadLetterResponse.from_record(discarded)

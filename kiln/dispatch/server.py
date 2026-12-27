@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import signal
+from typing import Any
 
 import asyncpg
 import grpc
@@ -8,6 +9,13 @@ import structlog
 
 from kiln.config import Settings
 from kiln.dispatch.servicer import DispatcherServicer
+from kiln.observability.logging import configure_logging
+from kiln.observability.metrics import monitor_event_loop_lag, start_metrics_http_server
+from kiln.observability.tracing import (
+    create_grpc_server_interceptors,
+    init_tracing,
+    shutdown_tracing,
+)
 from kiln.queue.wakeup import WakeupBus
 from kiln.store.pool import create_pool
 from kiln.v1 import dispatcher_pb2_grpc
@@ -22,9 +30,10 @@ def bind_grpc_server(
     *,
     host: str | None = None,
     port: int | None = None,
+    interceptors: list[Any] | None = None,
 ) -> tuple[grpc.aio.Server, int]:
     """Create and bind the async gRPC Dispatcher server, returning `(server, bound_port)`."""
-    server = grpc.aio.server()
+    server = grpc.aio.server(interceptors=interceptors) if interceptors else grpc.aio.server()
     servicer = DispatcherServicer(pool=pool, wakeup=wakeup, settings=settings)
     dispatcher_pb2_grpc.add_DispatcherServicer_to_server(  # type: ignore[no-untyped-call]
         servicer,
@@ -42,9 +51,11 @@ def create_grpc_server(
     pool: asyncpg.Pool,
     wakeup: WakeupBus | None,
     settings: Settings,
+    *,
+    interceptors: list[Any] | None = None,
 ) -> grpc.aio.Server:
     """Create and bind the async gRPC Dispatcher server."""
-    server, _ = bind_grpc_server(pool, wakeup, settings)
+    server, _ = bind_grpc_server(pool, wakeup, settings, interceptors=interceptors)
     return server
 
 
@@ -66,15 +77,35 @@ def _install_signal_handlers(
 async def serve(settings: Settings | None = None) -> None:
     """Run the gRPC dispatcher server until SIGINT or SIGTERM."""
     resolved_settings = settings if settings is not None else Settings()
+    configure_logging(
+        service="kiln-dispatch",
+        json_logs=resolved_settings.log_json,
+        level=resolved_settings.log_level,
+    )
+    if resolved_settings.metrics_enabled:
+        start_metrics_http_server(resolved_settings.metrics_port_dispatch)
+    tracer_provider = init_tracing(
+        service_name=f"{resolved_settings.otel_service_name}-dispatch",
+        enabled=resolved_settings.otel_enabled,
+        otlp_endpoint=resolved_settings.otel_exporter_otlp_endpoint,
+    )
+    interceptors = create_grpc_server_interceptors(tracer_provider)
+
     pool = await create_pool(resolved_settings)
     wakeup = WakeupBus(
         resolved_settings.redis_url,
         poll_interval_s=resolved_settings.claim_poll_interval_s,
     )
-    server = create_grpc_server(pool, wakeup, resolved_settings)
+    server = create_grpc_server(pool, wakeup, resolved_settings, interceptors=interceptors)
 
     stop_event = asyncio.Event()
     _install_signal_handlers(asyncio.get_running_loop(), stop_event)
+    lag_task = asyncio.create_task(
+        monitor_event_loop_lag(
+            stop_event,
+            interval_s=resolved_settings.event_loop_lag_interval_s,
+        )
+    )
 
     await server.start()
     _logger.info(
@@ -86,9 +117,13 @@ async def serve(settings: Settings | None = None) -> None:
         await stop_event.wait()
     finally:
         _logger.info("grpc_dispatcher_stopping")
+        stop_event.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await lag_task
         await server.stop(grace=5.0)
         await wakeup.close()
         await pool.close()
+        shutdown_tracing(tracer_provider)
 
 
 def main() -> None:

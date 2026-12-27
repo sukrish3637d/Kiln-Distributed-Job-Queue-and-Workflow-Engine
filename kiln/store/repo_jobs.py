@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from kiln.queue.retry import compute_backoff_s, resolve_retry_params
 from kiln.queue.state import JobStatus, assert_transition, new_uuid7
+from kiln.store.repo_usage import increment_usage_daily
 from kiln.workflow.advance import on_workflow_job_terminal
 
 _SQL_DIR = Path(__file__).resolve().parent / "sql"
@@ -142,6 +143,7 @@ class AckResult(BaseModel):
     status: str = ""
     reason: str = ""
     queue: str | None = None
+    duration_s: float | None = None
     wake_targets: list[tuple[UUID, str]] = Field(default_factory=list)
 
 
@@ -241,6 +243,18 @@ class JobRepository:
         """Fetch a single job scoped to `org_id`."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(_GET_JOB_SQL, org_id, job_id)
+        if row is None:
+            return None
+        return JobRecord.model_validate(dict(row))
+
+    async def get_job_by_idempotency_key(
+        self,
+        org_id: UUID,
+        idempotency_key: str,
+    ) -> JobRecord | None:
+        """Fetch a single job scoped to `(org_id, idempotency_key)`."""
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(_GET_JOB_BY_IDEM_SQL, org_id, idempotency_key)
         if row is None:
             return None
         return JobRecord.model_validate(dict(row))
@@ -441,8 +455,9 @@ class JobRepository:
             )
             if row is not None:
                 target_status = JobStatus(str(row["status"]))
+                queue_name = str(row["queue"])
                 assert_transition(JobStatus.RUNNING, target_status)
-                await conn.execute(
+                duration_ms = await conn.fetchval(
                     _CLOSE_JOB_ATTEMPT_SQL,
                     org_id,
                     attempt_id,
@@ -460,10 +475,13 @@ class JobRepository:
                         workflow_id=workflow_id,
                         step_status="succeeded",
                     )
+                await increment_usage_daily(conn, org_id, jobs_succeeded=1)
                 return AckResult(
                     accepted=True,
                     stale=False,
                     status=target_status.value,
+                    queue=queue_name,
+                    duration_s=(int(duration_ms) / 1000.0) if duration_ms is not None else None,
                     wake_targets=wake_targets,
                 )
 
@@ -551,7 +569,7 @@ class JobRepository:
             queue_name = str(row["queue"])
             assert_transition(JobStatus.RUNNING, target_status)
             outcome = "retry" if target_status == JobStatus.SCHEDULED else "failed"
-            await conn.execute(
+            duration_ms = await conn.fetchval(
                 _CLOSE_JOB_ATTEMPT_SQL,
                 org_id,
                 attempt_id,
@@ -572,12 +590,19 @@ class JobRepository:
                         workflow_id=workflow_id,
                         step_status="failed",
                     )
+            await increment_usage_daily(
+                conn,
+                org_id,
+                jobs_failed=1,
+                jobs_dead=1 if target_status == JobStatus.DEAD else 0,
+            )
 
         return AckResult(
             accepted=True,
             stale=False,
             status=target_status.value,
             queue=queue_name,
+            duration_s=(int(duration_ms) / 1000.0) if duration_ms is not None else None,
             wake_targets=wake_targets,
         )
 
@@ -607,6 +632,7 @@ class JobRepository:
             updated_job = JobRecord.model_validate(dict(updated_row))
             if updated_job.status == JobStatus.CANCELLED:
                 assert_transition(current_job.status, JobStatus.CANCELLED)
+                await increment_usage_daily(conn, org_id, jobs_cancelled=1)
                 return CancelJobResult(job=updated_job, outcome="cancelled")
             return CancelJobResult(job=updated_job, outcome="cancel_requested")
 
@@ -630,8 +656,9 @@ class JobRepository:
             )
             if row is not None:
                 target_status = JobStatus(str(row["status"]))
+                queue_name = str(row["queue"])
                 assert_transition(JobStatus.RUNNING, target_status)
-                await conn.execute(
+                duration_ms = await conn.fetchval(
                     _CLOSE_JOB_ATTEMPT_SQL,
                     org_id,
                     attempt_id,
@@ -649,10 +676,13 @@ class JobRepository:
                         workflow_id=workflow_id,
                         step_status="cancelled",
                     )
+                await increment_usage_daily(conn, org_id, jobs_cancelled=1)
                 return AckResult(
                     accepted=True,
                     stale=False,
                     status=target_status.value,
+                    queue=queue_name,
+                    duration_s=(int(duration_ms) / 1000.0) if duration_ms is not None else None,
                     wake_targets=wake_targets,
                 )
 

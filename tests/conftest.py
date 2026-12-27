@@ -7,6 +7,8 @@ import asyncpg
 import pytest
 from alembic import command
 from alembic.config import Config
+from testcontainers.core.container import DockerContainer
+from testcontainers.core.waiting_utils import wait_for_logs
 from testcontainers.postgres import PostgresContainer
 
 from kiln.config import Settings
@@ -46,6 +48,16 @@ def postgres_url() -> Iterator[str]:
             else:
                 os.environ["KILN_DATABASE_URL"] = previous_url
         yield db_url
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Iterator[str]:
+    """Start a session-scoped Redis 7 container for Lua rate-limit tests."""
+    with DockerContainer("redis:7-alpine").with_exposed_ports(6379) as container:
+        wait_for_logs(container, "Ready to accept connections", timeout=30)
+        host = container.get_container_host_ip()
+        port = container.get_exposed_port(6379)
+        yield f"redis://{host}:{port}/0"
 
 
 @pytest.fixture
