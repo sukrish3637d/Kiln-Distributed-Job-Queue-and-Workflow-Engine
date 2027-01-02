@@ -1,6 +1,6 @@
 COMPOSE_FILE := deploy/compose/docker-compose.yml
 
-.PHONY: install up down logs migrate migrate-check proto run run-dispatch run-scheduler lint test build-sdk
+.PHONY: install up down logs migrate migrate-check proto run run-dispatch run-scheduler lint test bench helm-lint docker-build build-sdk
 
 install:
 	uv sync
@@ -24,6 +24,7 @@ migrate-check:
 
 proto:
 	uv run python -m grpc_tools.protoc -I proto --python_out=. --pyi_out=. --grpc_python_out=. proto/kiln/v1/dispatcher.proto
+	uv run --no-sync python scripts/sync_sdk_proto.py
 
 run:
 	uv run uvicorn kiln.api.app:app --host 0.0.0.0 --port 8000 --loop auto --http httptools
@@ -40,6 +41,15 @@ lint:
 
 test:
 	uv run pytest -v
+
+bench:
+	uv run --no-sync python benchmarks/bench_kiln.py
+
+helm-lint:
+	helm lint deploy/helm/kiln --strict
+
+docker-build:
+	docker build -t kiln:local-check .
 
 build-sdk:
 	uv build --no-sources --clear sdk

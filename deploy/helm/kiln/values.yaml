@@ -1,0 +1,249 @@
+# Default values for Kiln.
+# Every environment variable maps cleanly to kiln/config.py (KILN_*).
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  # Replace with your container registry repository; never defaults to :latest.
+  repository: ghcr.io/your-org/kiln
+  # Defaults to .Chart.AppVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Name of an externally managed Secret (recommended for production).
+# Required keys: database-url, redis-url, bootstrap-token
+# Optional keys: database-url-direct (for scheduler behind PgBouncer), worker-api-key, dispatch-api-key
+existingSecret: ""
+
+# Set secret.create=true only for ephemeral local/dev tests; leave false in production.
+secret:
+  create: false
+  stringData: {}
+    # database-url: "postgresql://..."
+    # database-url-direct: "postgresql://..."
+    # redis-url: "redis://..."
+    # bootstrap-token: "..."
+    # dispatch-api-key: "..."
+    # worker-api-key: "..."
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Non-secret runtime configuration mapped to KILN_* environment variables in ConfigMap.
+config:
+  logJson: true
+  logLevel: INFO
+  dbPoolMin: 2
+  dbPoolMax: 16
+  # Set to 0 when api/dispatch/migration connect through PgBouncer in transaction mode.
+  dbStatementCacheSize: 0
+  maxPayloadBytes: 262144
+  defaultLeaseS: 30
+  claimPollIntervalS: 1.0
+  claimMaxWaitMs: 30000
+  reaperIntervalS: 5.0
+  reaperBatchSize: 1000
+  promoteIntervalS: 1.0
+  promoteBatchSize: 1000
+  priorityAgingMinutes: 0
+  cronIntervalS: 1.0
+  cronBatchSize: 100
+  dagAdvanceIntervalS: 0.5
+  dagAdvanceBatchSize: 50
+  leaderLockKey: kiln-scheduler
+  leaderRetryIntervalS: 2.0
+  idemCleanupIntervalS: 3600.0
+  idemRetentionDays: 7
+  idemCleanupBatchSize: 1000
+  authCacheTtlS: 30
+  authCacheMaxSize: 4096
+  apiKeyTouchIntervalS: 60.0
+  rateLimitEnabled: true
+  rateLimitLocalFallback: true
+  metricsEnabled: true
+  metricsPortDispatch: 9101
+  metricsPortScheduler: 9102
+  eventLoopLagIntervalS: 0.5
+  otelEnabled: false
+  otelExporterOtlpEndpoint: "http://otel-collector:4317"
+  otelServiceName: kiln
+
+# Pod-level non-root security context (matches UID/GID 10001 in Dockerfile).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+# Container-level hardened security context (paired with /tmp emptyDir mount).
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# Control-plane REST API Deployment (uvicorn kiln.api.app:create_app --factory).
+api:
+  replicaCount: 2
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+  service:
+    type: ClusterIP
+    port: 8000
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# gRPC Dispatcher Deployment (python -m kiln.dispatch.server).
+dispatch:
+  replicaCount: 2
+  terminationGracePeriodSeconds: 45
+  service:
+    type: ClusterIP
+    # Default to a headless Service (clusterIP: None) so gRPC HTTP/2 clients perform
+    # DNS-based client-side round-robin across pods. Set headless: false if using an
+    # L7 gRPC proxy/mesh such as Envoy, Cilium HTTP/2 LB, or Linkerd.
+    headless: true
+    port: 50051
+    metricsPort: 9101
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# Scheduler Deployment (python -m kiln.scheduler.runner) — active/standby via pg_try_advisory_lock.
+# Do NOT enable HPA on scheduler; extra replicas stay standby until leadership fails over.
+scheduler:
+  replicaCount: 2
+  terminationGracePeriodSeconds: 30
+  # IMPORTANT: PostgreSQL session advisory locks require a direct PostgreSQL DSN or
+  # session-mode pooler (NEVER transaction-mode PgBouncer). Set to "database-url-direct"
+  # when api/dispatch use transaction-mode PgBouncer on "database-url".
+  directDatabaseUrlSecretKey: database-url
+  service:
+    type: ClusterIP
+    metricsPort: 9102
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Optional Worker Deployment template (disabled by default until you supply handler code).
+worker:
+  enabled: false
+  replicaCount: 2
+  # Must exceed Worker(..., drain_timeout_s=...) so in-flight jobs drain cleanly on rollout.
+  terminationGracePeriodSeconds: 60
+  apiKeySecretKey: worker-api-key
+  image:
+    repository: ""
+    tag: ""
+  command: []
+  args: []
+  env: []
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Pre-install / pre-upgrade Alembic migration hook Job.
+migrationJob:
+  enabled: true
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: kiln.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+networkPolicy:
+  enabled: false
+  allowPrometheusNamespace: monitoring
+  allowIngressNamespace: ingress-nginx
+  postgresCidr: "10.0.0.0/8"
+  postgresPort: 5432
+  redisCidr: "10.0.0.0/8"
+  redisPort: 6379
+
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  interval: 15s
+  scrapeTimeout: 10s
+  labels: {}

@@ -1,0 +1,22 @@
+{{- if .Values.dispatch.hpa.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "kiln.fullname" . }}-dispatch
+  labels:
+    {{- include "kiln.componentLabels" (dict "root" . "component" "dispatch") | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "kiln.fullname" . }}-dispatch
+  minReplicas: {{ .Values.dispatch.hpa.minReplicas }}
+  maxReplicas: {{ .Values.dispatch.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.dispatch.hpa.targetCPUUtilizationPercentage }}
+{{- end }}

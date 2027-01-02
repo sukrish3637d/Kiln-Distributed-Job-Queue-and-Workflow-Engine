@@ -1,0 +1,16 @@
+apiVersion: v2
+name: kiln
+description: Production Helm chart for Kiln distributed job queue and DAG workflow engine
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - job-queue
+  - workflow
+  - dag
+  - postgresql
+  - redis
+  - grpc
+home: https://github.com/sukrish3637d/Kiln-Distributed-Job-Queue-and-Workflow-Engine
+sources:
+  - https://github.com/sukrish3637d/Kiln-Distributed-Job-Queue-and-Workflow-Engine

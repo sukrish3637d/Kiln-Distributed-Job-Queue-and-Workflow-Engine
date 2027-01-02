@@ -1,0 +1,80 @@
+name: Release kiln-sdk
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target package index
+        required: true
+        default: testpypi
+        type: choice
+        options:
+          - testpypi
+          - pypi
+  push:
+    tags:
+      - "sdk-v*"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    name: Build & Publish kiln-sdk
+    runs-on: ubuntu-latest
+    environment: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi') && 'testpypi' || 'pypi' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv with Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked environment
+        run: uv sync --frozen
+
+      - name: Verify SDK vendored protobuf stubs are in sync
+        run: uv run --no-sync python scripts/sync_sdk_proto.py --check
+
+      - name: Build kiln-sdk wheel and sdist
+        run: uv build --no-sources --clear sdk
+
+      - name: Verify isolated wheel import
+        run: |
+          uv run --no-sync python -c '
+          import glob, os, subprocess, sys
+          repo = os.getcwd()
+          sdk_dir = os.path.join(repo, "sdk")
+          whl = os.path.abspath(glob.glob("sdk/dist/kiln_sdk-*.whl")[0])
+          sp = [p for p in sys.path if p.endswith("site-packages")]
+          env = os.environ.copy()
+          env["PYTHONPATH"] = os.pathsep.join([whl, *sp])
+          code = (
+              "import os, sys; "
+              f"sys.path[:] = [p for p in sys.path if p and os.path.abspath(p) not in ({repo!r}, {sdk_dir!r})]; "
+              "import kiln_sdk; "
+              "from kiln_sdk import Client, Worker, Permanent, Retry, KilnAPIError; "
+              "from kiln_sdk._proto import dispatcher_pb2, dispatcher_pb2_grpc; "
+              "assert \"kiln\" not in sys.modules; "
+              "assert hasattr(dispatcher_pb2, \"CancelAckRequest\"); "
+              "assert hasattr(dispatcher_pb2_grpc, \"DispatcherStub\"); "
+              "print(\"Standalone wheel import OK:\", kiln_sdk.__version__)"
+          )
+          subprocess.run([sys.executable, "-c", code], cwd="/tmp", env=env, check=True)
+          '
+
+      - name: Publish to TestPyPI (OIDC Trusted Publishing)
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+        run: |
+          uv publish --publish-url https://test.pypi.org/legacy/ --trusted-publishing always sdk/dist/*
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        if: github.event_name == 'push' || inputs.target == 'pypi'
+        run: |
+          uv publish --trusted-publishing always sdk/dist/*

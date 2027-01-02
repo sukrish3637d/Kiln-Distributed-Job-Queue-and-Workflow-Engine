@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -13,8 +14,12 @@ from kiln.workflow.advance import on_workflow_job_terminal
 
 _SQL_DIR = Path(__file__).resolve().parent / "sql"
 _ENQUEUE_JOB_SQL = (_SQL_DIR / "enqueue_job.sql").read_text(encoding="utf-8")
+_ENQUEUE_JOBS_BATCH_SQL = (_SQL_DIR / "enqueue_jobs_batch.sql").read_text(encoding="utf-8")
 _GET_JOB_SQL = (_SQL_DIR / "get_job.sql").read_text(encoding="utf-8")
 _GET_JOB_BY_IDEM_SQL = (_SQL_DIR / "get_job_by_idempotency_key.sql").read_text(encoding="utf-8")
+_GET_JOBS_BY_IDEM_KEYS_SQL = (_SQL_DIR / "get_jobs_by_idempotency_keys.sql").read_text(
+    encoding="utf-8"
+)
 _GET_JOB_ATTEMPTS_SQL = (_SQL_DIR / "get_job_attempts.sql").read_text(encoding="utf-8")
 _LIST_JOBS_SQL = (_SQL_DIR / "list_jobs.sql").read_text(encoding="utf-8")
 _CLAIM_JOBS_SQL = (_SQL_DIR / "claim_jobs.sql").read_text(encoding="utf-8")
@@ -147,6 +152,22 @@ class AckResult(BaseModel):
     wake_targets: list[tuple[UUID, str]] = Field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class BatchJobItem:
+    """Input descriptor for a single item inside `enqueue_jobs_batch()`."""
+
+    queue: str
+    payload: dict[str, Any]
+    priority: int = 5
+    idempotency_key: str | None = None
+    run_at: datetime | None = None
+    max_attempts: int = 3
+    timeout_s: int = 300
+    payload_meta: dict[str, Any] | None = None
+    retry_base_s: float | None = None
+    retry_cap_s: float | None = None
+
+
 class JobRepository:
     """Async repository for tenant-scoped job, attempt, cancel, and DLQ operations."""
 
@@ -238,6 +259,156 @@ class JobRepository:
                 "A job with the given idempotency_key already exists."
             )
         return result.job
+
+    async def get_jobs_by_idempotency_keys(
+        self,
+        org_id: UUID,
+        idempotency_keys: list[str],
+        *,
+        conn: asyncpg.Connection | None = None,
+    ) -> dict[str, JobRecord]:
+        """Fetch existing jobs matching any key in `idempotency_keys`, keyed by key."""
+        unique_keys = list(dict.fromkeys(idempotency_keys))
+        if not unique_keys:
+            return {}
+        if conn is not None:
+            rows = await conn.fetch(_GET_JOBS_BY_IDEM_KEYS_SQL, org_id, unique_keys)
+        else:
+            async with self._pool.acquire() as pooled:
+                rows = await pooled.fetch(_GET_JOBS_BY_IDEM_KEYS_SQL, org_id, unique_keys)
+        out: dict[str, JobRecord] = {}
+        for row in rows:
+            job = JobRecord.model_validate(dict(row))
+            if job.idempotency_key is not None:
+                out[job.idempotency_key] = job
+        return out
+
+    async def enqueue_jobs_batch(
+        self,
+        *,
+        org_id: UUID,
+        items: list[BatchJobItem],
+        conn: asyncpg.Connection | None = None,
+    ) -> list[EnqueueResult]:
+        """Bulk-enqueue jobs in a single unnest round trip preserving input order."""
+        if not items:
+            return []
+
+        async def _run(active_conn: asyncpg.Connection) -> list[EnqueueResult]:
+            unique_keys = list(
+                dict.fromkeys(
+                    item.idempotency_key for item in items if item.idempotency_key is not None
+                )
+            )
+            existing_by_key = await self.get_jobs_by_idempotency_keys(
+                org_id,
+                unique_keys,
+                conn=active_conn,
+            )
+
+            results: list[EnqueueResult | None] = [None] * len(items)
+            seen_new_keys: dict[str, int] = {}
+            dup_source_index: dict[int, int] = {}
+            insert_indices: list[int] = []
+
+            for idx, item in enumerate(items):
+                key = item.idempotency_key
+                if key is not None:
+                    existing_job = existing_by_key.get(key)
+                    if existing_job is not None:
+                        results[idx] = EnqueueResult(job=existing_job, replayed=True)
+                    elif key in seen_new_keys:
+                        dup_source_index[idx] = seen_new_keys[key]
+                    else:
+                        seen_new_keys[key] = idx
+                        insert_indices.append(idx)
+                else:
+                    insert_indices.append(idx)
+
+            if insert_indices:
+                ids = [new_uuid7() for _ in insert_indices]
+                queues = [items[i].queue for i in insert_indices]
+                payloads = [items[i].payload for i in insert_indices]
+                metas = [
+                    items[i].payload_meta if items[i].payload_meta is not None else {}
+                    for i in insert_indices
+                ]
+                statuses = [JobStatus.PENDING.value for _ in insert_indices]
+                priorities = [items[i].priority for i in insert_indices]
+                idem_keys = [items[i].idempotency_key for i in insert_indices]
+                run_ats = [items[i].run_at for i in insert_indices]
+                max_attempts_list = [items[i].max_attempts for i in insert_indices]
+                timeout_s_list = [items[i].timeout_s for i in insert_indices]
+                retry_base_list = [items[i].retry_base_s for i in insert_indices]
+                retry_cap_list = [items[i].retry_cap_s for i in insert_indices]
+
+                inserted_rows = await active_conn.fetch(
+                    _ENQUEUE_JOBS_BATCH_SQL,
+                    org_id,
+                    ids,
+                    queues,
+                    payloads,
+                    metas,
+                    statuses,
+                    priorities,
+                    idem_keys,
+                    run_ats,
+                    max_attempts_list,
+                    timeout_s_list,
+                    retry_base_list,
+                    retry_cap_list,
+                )
+                inserted_by_id = {
+                    row["id"]: JobRecord.model_validate(dict(row)) for row in inserted_rows
+                }
+
+                missing_indices: list[int] = []
+                for idx, job_id in zip(insert_indices, ids, strict=True):
+                    inserted_job = inserted_by_id.get(job_id)
+                    if inserted_job is not None:
+                        results[idx] = EnqueueResult(job=inserted_job, replayed=False)
+                    else:
+                        missing_indices.append(idx)
+
+                if missing_indices:
+                    missing_keys = [
+                        key
+                        for idx in missing_indices
+                        if (key := items[idx].idempotency_key) is not None
+                    ]
+                    if not missing_keys:
+                        raise RuntimeError("enqueue_jobs_batch missed rows without idempotency.")
+                    race_winners = await self.get_jobs_by_idempotency_keys(
+                        org_id,
+                        missing_keys,
+                        conn=active_conn,
+                    )
+                    for idx in missing_indices:
+                        mkey = items[idx].idempotency_key
+                        winner = race_winners.get(mkey) if mkey is not None else None
+                        if winner is None:
+                            raise RuntimeError(
+                                "Conflicting batch job could not be retrieved by idempotency_key."
+                            )
+                        results[idx] = EnqueueResult(job=winner, replayed=True)
+
+            for idx, src_idx in dup_source_index.items():
+                src_res = results[src_idx]
+                if src_res is None:
+                    raise RuntimeError("Duplicate batch key source entry was not resolved.")
+                results[idx] = EnqueueResult(job=src_res.job, replayed=True)
+
+            final_results: list[EnqueueResult] = []
+            for res in results:
+                if res is None:
+                    raise RuntimeError("Batch enqueue produced an unresolved item.")
+                final_results.append(res)
+            return final_results
+
+        if conn is not None:
+            return await _run(conn)
+        async with self._pool.acquire() as pooled, pooled.transaction():
+            return await _run(pooled)
 
     async def get_job(self, org_id: UUID, job_id: UUID) -> JobRecord | None:
         """Fetch a single job scoped to `org_id`."""

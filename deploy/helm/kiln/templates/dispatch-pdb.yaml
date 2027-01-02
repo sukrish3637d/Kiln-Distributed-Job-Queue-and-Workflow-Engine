@@ -1,0 +1,13 @@
+{{- if .Values.dispatch.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "kiln.fullname" . }}-dispatch
+  labels:
+    {{- include "kiln.componentLabels" (dict "root" . "component" "dispatch") | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.dispatch.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "kiln.componentSelectorLabels" (dict "root" . "component" "dispatch") | nindent 6 }}
+{{- end }}

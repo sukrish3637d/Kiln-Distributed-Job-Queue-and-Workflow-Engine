@@ -1,5 +1,6 @@
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
+
+from kiln.api.responses import OrjsonResponse
 
 
 class ProblemDetailError(Exception):
@@ -24,7 +25,7 @@ class ProblemDetailError(Exception):
         super().__init__(detail)
 
 
-async def problem_detail_handler(request: Request, exc: Exception) -> ORJSONResponse:
+async def problem_detail_handler(request: Request, exc: Exception) -> OrjsonResponse:
     """Serialize `ProblemDetailError` as RFC 9457 `application/problem+json`."""
     if not isinstance(exc, ProblemDetailError):
         raise exc
@@ -36,7 +37,7 @@ async def problem_detail_handler(request: Request, exc: Exception) -> ORJSONResp
         "detail": exc.detail,
         "instance": exc.instance if exc.instance is not None else str(request.url.path),
     }
-    return ORJSONResponse(
+    return OrjsonResponse(
         content=content,
         status_code=exc.status_code,
         headers=exc.headers,

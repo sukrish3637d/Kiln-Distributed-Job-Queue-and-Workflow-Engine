@@ -725,3 +725,24 @@ class AuditLogListResponse(BaseModel):
 
     items: list[AuditLogResponse]
     next_cursor: str | None = None
+
+
+class BatchEnqueueRequest(BaseModel):
+    """Request payload for bulk-enqueuing up to 500 jobs atomically."""
+
+    jobs: list[EnqueueJobRequest] = Field(min_length=1, max_length=500)
+
+
+class BatchEnqueueItemResponse(BaseModel):
+    """Single item result in a batch enqueue response."""
+
+    job: JobResponse
+    replayed: bool
+
+
+class BatchEnqueueResponse(BaseModel):
+    """Response payload preserving input order for `POST /v1/jobs:batch`."""
+
+    items: list[BatchEnqueueItemResponse]
+    enqueued_count: int
+    replayed_count: int

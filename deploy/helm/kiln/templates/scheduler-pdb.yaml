@@ -1,0 +1,13 @@
+{{- if .Values.scheduler.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "kiln.fullname" . }}-scheduler
+  labels:
+    {{- include "kiln.componentLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.scheduler.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "kiln.componentSelectorLabels" (dict "root" . "component" "scheduler") | nindent 6 }}
+{{- end }}

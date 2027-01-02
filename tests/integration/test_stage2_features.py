@@ -126,25 +126,28 @@ async def test_poison_job_backoff_then_dlq_retry_and_re_die(
     scheduler = SchedulerRunner(pool=grpc_env.pool, wakeup=None, settings=sched_settings)
     sched_task = asyncio.create_task(scheduler.run(sched_stop))
 
-    worker_stop = asyncio.Event()
-    worker = Worker(
-        addr=grpc_env.addr,
-        api_key=api_key,
-        queues=["poison-q"],
-        concurrency=2,
-        lease_s=5,
-        heartbeat_interval_s=0.5,
-        wait_ms=100,
-        drain_timeout_s=3.0,
-    )
+    def _start_poison_worker() -> tuple[asyncio.Event, asyncio.Task[None]]:
+        stop_ev = asyncio.Event()
+        w = Worker(
+            addr=grpc_env.addr,
+            api_key=api_key,
+            queues=["poison-q"],
+            concurrency=2,
+            lease_s=5,
+            heartbeat_interval_s=0.5,
+            wait_ms=100,
+            drain_timeout_s=3.0,
+        )
 
-    @worker.handle("poison-q")
-    async def handle_poison(ctx: JobContext, job: ClaimedJob) -> dict[str, bool]:
-        if job.payload.get("poison"):
-            raise RuntimeError("poison boom")
-        return {"ok": True}
+        @w.handle("poison-q")
+        async def handle_poison(ctx: JobContext, job: ClaimedJob) -> dict[str, bool]:
+            if job.payload.get("poison"):
+                raise RuntimeError("poison boom")
+            return {"ok": True}
 
-    worker_task = asyncio.create_task(worker.run(stop_event=worker_stop))
+        return stop_ev, asyncio.create_task(w.run(stop_event=stop_ev))
+
+    worker_stop, worker_task = _start_poison_worker()
 
     try:
         poison_resp = await client.post(
@@ -175,6 +178,10 @@ async def test_poison_job_backoff_then_dlq_retry_and_re_die(
         assert dlq_page.status_code == 200, dlq_page.text
         assert any(item["job_id"] == poison_id for item in dlq_page.json()["items"])
 
+        # Pause worker during :retry so Redis wakeup timeout cannot let it re-die early.
+        worker_stop.set()
+        await asyncio.wait_for(worker_task, timeout=10.0)
+
         retry_resp = await client.post(f"/v1/jobs/{poison_id}:retry", headers=headers)
         assert retry_resp.status_code == 200, retry_resp.text
         assert retry_resp.json()["status"] == "pending"
@@ -190,6 +197,8 @@ async def test_poison_job_backoff_then_dlq_retry_and_re_die(
                 UUID(poison_id),
             )
             assert retried_at is not None
+
+        worker_stop, worker_task = _start_poison_worker()
 
         poison_dead_2 = await _poll_job_until(client, headers, poison_id, {"dead"})
         assert poison_dead_2["attempt_count"] == 3

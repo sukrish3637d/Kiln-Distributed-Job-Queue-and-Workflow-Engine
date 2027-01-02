@@ -1,0 +1,86 @@
+INSERT INTO jobs (
+    id,
+    org_id,
+    queue,
+    status,
+    priority,
+    payload,
+    payload_meta,
+    idempotency_key,
+    run_at,
+    max_attempts,
+    timeout_s,
+    retry_base_s,
+    retry_cap_s
+)
+SELECT
+    t.id,
+    $1::uuid,
+    t.queue,
+    CASE
+        WHEN t.run_at IS NOT NULL AND t.run_at > now() THEN 'scheduled'
+        ELSE t.status
+    END,
+    t.priority,
+    t.payload,
+    t.payload_meta,
+    t.idempotency_key,
+    COALESCE(t.run_at, now()),
+    t.max_attempts,
+    t.timeout_s,
+    t.retry_base_s,
+    t.retry_cap_s
+FROM unnest(
+    $2::uuid[],
+    $3::text[],
+    $4::jsonb[],
+    $5::jsonb[],
+    $6::text[],
+    $7::smallint[],
+    $8::text[],
+    $9::timestamptz[],
+    $10::smallint[],
+    $11::int[],
+    $12::double precision[],
+    $13::double precision[]
+) AS t(
+    id,
+    queue,
+    payload,
+    payload_meta,
+    status,
+    priority,
+    idempotency_key,
+    run_at,
+    max_attempts,
+    timeout_s,
+    retry_base_s,
+    retry_cap_s
+)
+ON CONFLICT (org_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+RETURNING
+    id,
+    org_id,
+    queue,
+    status,
+    priority,
+    payload,
+    payload_meta,
+    result,
+    idempotency_key,
+    run_at,
+    max_attempts,
+    attempts,
+    timeout_s,
+    lease_expires_at,
+    worker_id,
+    current_attempt_id,
+    workflow_id,
+    step_key,
+    cancel_requested,
+    last_error,
+    retry_base_s,
+    retry_cap_s,
+    created_at,
+    updated_at,
+    finished_at;

@@ -56,7 +56,7 @@ packages = ["kiln"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["kiln/v1"]
+extend-exclude = ["kiln/v1", "sdk/kiln_sdk/_proto"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "TID", "ASYNC"]
@@ -76,7 +76,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID", "ASYNC"]
 strict = true
 python_version = "3.12"
 mypy_path = "sdk"
-exclude = ["kiln/v1/"]
+exclude = ["kiln/v1/", "sdk/kiln_sdk/_proto/"]
 
 [[tool.mypy.overrides]]
 module = [
@@ -90,16 +90,19 @@ module = [
     "google.protobuf.*",
     "kiln.v1",
     "kiln.v1.*",
+    "kiln_sdk._proto",
+    "kiln_sdk._proto.*",
     "croniter",
     "croniter.*",
 ]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["kiln.v1", "kiln.v1.*"]
+module = ["kiln.v1", "kiln.v1.*", "kiln_sdk._proto", "kiln_sdk._proto.*"]
 ignore_errors = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = [".", "sdk"]

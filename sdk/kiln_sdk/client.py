@@ -159,6 +159,14 @@ class Client:
             raise ValueError("Unexpected response format from POST /v1/jobs.")
         return EnqueuedJob(job=data, replayed=replayed)
 
+    async def enqueue_batch(self, jobs: list[dict[str, Any]]) -> dict[str, Any]:
+        """Bulk-enqueue up to 500 jobs via `POST /v1/jobs:batch`."""
+        resp = await self._request("POST", "/v1/jobs:batch", json_body={"jobs": jobs})
+        data = self._json(resp)
+        if not isinstance(data, dict):
+            raise ValueError("Unexpected response format from POST /v1/jobs:batch.")
+        return data
+
     async def get_job(self, job_id: str | UUID) -> dict[str, Any]:
         """Fetch a single job and its execution attempts."""
         resp = await self._request("GET", f"/v1/jobs/{job_id}")

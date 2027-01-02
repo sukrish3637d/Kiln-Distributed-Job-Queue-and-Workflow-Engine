@@ -1,0 +1,70 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kiln.fullname" . }}-default
+  labels:
+    {{- include "kiln.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kiln.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Control-plane API traffic from ingress controller namespace
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.allowIngressNamespace | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.service.port }}
+    # Prometheus metrics scrapes for api, dispatch, and scheduler
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.allowPrometheusNamespace | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.service.port }}
+        - protocol: TCP
+          port: {{ .Values.dispatch.service.metricsPort }}
+        - protocol: TCP
+          port: {{ .Values.scheduler.service.metricsPort }}
+    # In-release traffic (e.g., worker pods calling dispatcher gRPC on 50051)
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kiln.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.dispatch.service.port }}
+  egress:
+    # Cluster DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internal release service-to-service traffic (worker -> dispatch)
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "kiln.selectorLabels" . | nindent 14 }}
+    # PostgreSQL 16
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.postgresCidr | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.networkPolicy.postgresPort }}
+    # Redis 7
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.redisCidr | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.networkPolicy.redisPort }}
+{{- end }}

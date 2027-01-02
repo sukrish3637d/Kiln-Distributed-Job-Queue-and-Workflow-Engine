@@ -13,7 +13,7 @@ import grpc
 import orjson
 import structlog
 
-from kiln.v1 import dispatcher_pb2, dispatcher_pb2_grpc
+from kiln_sdk._proto import dispatcher_pb2, dispatcher_pb2_grpc
 from kiln_sdk.context import JobContext, JobHandler
 from kiln_sdk.exceptions import Permanent, Retry
 from kiln_sdk.models import ClaimedJob

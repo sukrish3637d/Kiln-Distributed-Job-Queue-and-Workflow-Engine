@@ -1,0 +1,97 @@
+# Example production overrides for Kiln.
+# Expects an externally provisioned Secret (e.g. via ExternalSecrets / Vault / SealedSecrets)
+# named "kiln-secrets" containing:
+#   - database-url          (PgBouncer transaction pool or direct PostgreSQL DSN for api/dispatch)
+#   - database-url-direct   (direct PostgreSQL / session-mode DSN for scheduler advisory locks)
+#   - redis-url             (Redis 7 TLS/Auth URL)
+#   - bootstrap-token       (high-entropy org bootstrap token)
+#   - worker-api-key        (optional, if deploying workers)
+
+existingSecret: kiln-secrets
+
+secret:
+  create: false
+
+config:
+  logJson: true
+  logLevel: INFO
+  # Required for asyncpg when api/dispatch connect through PgBouncer transaction pooling.
+  dbStatementCacheSize: 0
+  dbPoolMin: 4
+  dbPoolMax: 32
+  otelEnabled: true
+  otelExporterOtlpEndpoint: "http://otel-collector.monitoring.svc.cluster.local:4317"
+  otelServiceName: kiln
+
+api:
+  replicaCount: 3
+  hpa:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 65
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+
+dispatch:
+  replicaCount: 3
+  hpa:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 65
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+
+scheduler:
+  replicaCount: 2
+  # Point scheduler to direct PostgreSQL / session pooler for pg_try_advisory_lock safety.
+  directDatabaseUrlSecretKey: database-url-direct
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+# Keep disabled until supplying your worker handler image/command.
+worker:
+  enabled: false
+
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: kiln.internal.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: kiln-tls
+      hosts:
+        - kiln.internal.example.com
+
+networkPolicy:
+  enabled: true
+  allowPrometheusNamespace: monitoring
+  allowIngressNamespace: ingress-nginx
+  postgresCidr: "10.0.0.0/8"
+  redisCidr: "10.0.0.0/8"
+
+serviceMonitor:
+  enabled: true
+  interval: 15s
+  scrapeTimeout: 10s
+  labels:
+    release: kube-prometheus-stack

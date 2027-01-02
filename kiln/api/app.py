@@ -5,9 +5,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import ORJSONResponse
 
 from kiln.api.errors import ProblemDetailError, problem_detail_handler
+from kiln.api.responses import OrjsonResponse
 from kiln.api.routes import (
     api_keys,
     audit,
@@ -99,7 +99,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application = FastAPI(
         title="Kiln",
         version="0.1.0",
-        default_response_class=ORJSONResponse,
+        default_response_class=OrjsonResponse,
         lifespan=lifespan,
     )
     application.state.settings = resolved_settings

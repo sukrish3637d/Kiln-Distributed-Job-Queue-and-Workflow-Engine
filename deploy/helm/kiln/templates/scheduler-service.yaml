@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kiln.fullname" . }}-scheduler
+  labels:
+    {{- include "kiln.componentLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+spec:
+  type: {{ .Values.scheduler.service.type }}
+  ports:
+    - name: metrics
+      port: {{ .Values.scheduler.service.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "kiln.componentSelectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}

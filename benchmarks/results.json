@@ -1,0 +1,186 @@
+{
+  "environment": {
+    "cpu_model": "AMD Ryzen 7 7435HS",
+    "docker_version": "Docker version 29.10.1, build c48360f",
+    "logical_cores": 16,
+    "os": "Microsoft Windows 11 Home Single Language 10.0.26300 64-bit",
+    "physical_cores": 8,
+    "postgres_version": "PostgreSQL 16.16 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "python_version": "3.12.10",
+    "ram_gb": 15.82,
+    "redis_version": "Redis 7.4.12"
+  },
+  "generated_at": "2027-01-02T05:56:03.679615+00:00",
+  "k6": {
+    "batch": {
+      "stdout": "/\\      Grafana   /‾‾/  \n    /\\  /  \\     |\\  __   /  /   \n   /  \\/    \\    | |/ /  /   ‾‾\\ \n  /          \\   |   (  |  (‾)  |\n / __________ \\  |_|\\_\\  \\_____/ \n\n\n     execution: local\n        script: /bench/api_enqueue_k6.js\n        output: -\n\n     scenarios: (100.00%) 1 scenario, 10 max VUs, 45s max duration (incl. graceful stop):\n              * default: 10 looping VUs for 15s (gracefulStop: 30s)\n\n\nrunning (01.0s), 10/10 VUs, 64 complete and 0 interrupted iterations\ndefault   [   7% ] 10 VUs  01.0s/15s\n\nrunning (02.0s), 10/10 VUs, 142 complete and 0 interrupted iterations\ndefault   [  13% ] 10 VUs  02.0s/15s\n\nrunning (03.0s), 10/10 VUs, 216 complete and 0 interrupted iterations\ndefault   [  20% ] 10 VUs  03.0s/15s\n\nrunning (04.0s), 10/10 VUs, 287 complete and 0 interrupted iterations\ndefault   [  27% ] 10 VUs  04.0s/15s\n\nrunning (05.0s), 10/10 VUs, 360 complete and 0 interrupted iterations\ndefault   [  33% ] 10 VUs  05.0s/15s\n\nrunning (06.0s), 10/10 VUs, 424 complete and 0 interrupted iterations\ndefault   [  40% ] 10 VUs  06.0s/15s\n\nrunning (07.0s), 10/10 VUs, 483 complete and 0 interrupted iterations\ndefault   [  47% ] 10 VUs  07.0s/15s\n\nrunning (08.0s), 10/10 VUs, 552 complete and 0 interrupted iterations\ndefault   [  53% ] 10 VUs  08.0s/15s\n\nrunning (09.0s), 10/10 VUs, 629 complete and 0 interrupted iterations\ndefault   [  60% ] 10 VUs  09.0s/15s\n\nrunning (10.0s), 10/10 VUs, 694 complete and 0 interrupted iterations\ndefault   [  67% ] 10 VUs  10.0s/15s\n\nrunning (11.0s), 10/10 VUs, 765 complete and 0 interrupted iterations\ndefault   [  73% ] 10 VUs  11.0s/15s\n\nrunning (12.0s), 10/10 VUs, 840 complete and 0 interrupted iterations\ndefault   [  80% ] 10 VUs  12.0s/15s\n\nrunning (13.0s), 10/10 VUs, 907 complete and 0 interrupted iterations\ndefault   [  87% ] 10 VUs  13.0s/15s\n\nrunning (14.0s), 10/10 VUs, 969 complete and 0 interrupted iterations\ndefault   [  93% ] 10 VUs  14.0s/15s\n\nrunning (15.0s), 10/10 VUs, 1043 complete and 0 interrupted iterations\ndefault   [ 100% ] 10 VUs  15.0s/15s\n=== Kiln k6 Summary (mode=batch, vus=10, duration=15.09s) ===\n  requests:  1053 (69.77 req/s)\n  enqueued:  52650 (3488.32 jobs/s)\n  latency:   p50=137.40ms  p95=191.45ms  p99=226.28ms\n  errors:    0 (0.0000%)\nK6_JSON_SUMMARY={\"mode\":\"batch\",\"vus\":10,\"duration_s\":15.093,\"batch_size\":50,\"total_requests\":1053,\"requests_per_sec\":69.77,\"total_jobs\":52650,\"jobs_per_sec\":3488.32,\"latency_ms\":{\"p50\":137.4,\"p95\":191.45,\"p99\":226.28},\"errors\":0,\"error_rate_pct\":0}\n\nrunning (15.1s), 00/10 VUs, 1053 complete and 0 interrupted iterations\ndefault ✓ [ 100% ] 10 VUs  15s",
+      "summary": {
+        "batch_size": 50,
+        "duration_s": 15.093,
+        "error_rate_pct": 0,
+        "errors": 0,
+        "jobs_per_sec": 3488.32,
+        "latency_ms": {
+          "p50": 137.4,
+          "p95": 191.45,
+          "p99": 226.28
+        },
+        "mode": "batch",
+        "requests_per_sec": 69.77,
+        "total_jobs": 52650,
+        "total_requests": 1053,
+        "vus": 10
+      }
+    },
+    "runner": "docker (grafana/k6:latest)",
+    "single": {
+      "stdout": "/\\      Grafana   /‾‾/  \n    /\\  /  \\     |\\  __   /  /   \n   /  \\/    \\    | |/ /  /   ‾‾\\ \n  /          \\   |   (  |  (‾)  |\n / __________ \\  |_|\\_\\  \\_____/ \n\n\n     execution: local\n        script: /bench/api_enqueue_k6.js\n        output: -\n\n     scenarios: (100.00%) 1 scenario, 20 max VUs, 45s max duration (incl. graceful stop):\n              * default: 20 looping VUs for 15s (gracefulStop: 30s)\n\n\nrunning (01.0s), 20/20 VUs, 100 complete and 0 interrupted iterations\ndefault   [   7% ] 20 VUs  01.0s/15s\n\nrunning (02.0s), 20/20 VUs, 221 complete and 0 interrupted iterations\ndefault   [  13% ] 20 VUs  02.0s/15s\n\nrunning (03.0s), 20/20 VUs, 302 complete and 0 interrupted iterations\ndefault   [  20% ] 20 VUs  03.0s/15s\n\nrunning (04.0s), 20/20 VUs, 364 complete and 0 interrupted iterations\ndefault   [  27% ] 20 VUs  04.0s/15s\n\nrunning (05.0s), 20/20 VUs, 467 complete and 0 interrupted iterations\ndefault   [  33% ] 20 VUs  05.0s/15s\n\nrunning (06.0s), 20/20 VUs, 606 complete and 0 interrupted iterations\ndefault   [  40% ] 20 VUs  06.0s/15s\n\nrunning (07.0s), 20/20 VUs, 731 complete and 0 interrupted iterations\ndefault   [  47% ] 20 VUs  07.0s/15s\n\nrunning (08.0s), 20/20 VUs, 871 complete and 0 interrupted iterations\ndefault   [  53% ] 20 VUs  08.0s/15s\n\nrunning (09.0s), 20/20 VUs, 1012 complete and 0 interrupted iterations\ndefault   [  60% ] 20 VUs  09.0s/15s\n\nrunning (10.0s), 20/20 VUs, 1137 complete and 0 interrupted iterations\ndefault   [  67% ] 20 VUs  10.0s/15s\n\nrunning (11.0s), 20/20 VUs, 1272 complete and 0 interrupted iterations\ndefault   [  73% ] 20 VUs  11.0s/15s\n\nrunning (12.0s), 20/20 VUs, 1413 complete and 0 interrupted iterations\ndefault   [  80% ] 20 VUs  12.0s/15s\n\nrunning (13.0s), 20/20 VUs, 1534 complete and 0 interrupted iterations\ndefault   [  87% ] 20 VUs  13.0s/15s\n\nrunning (14.0s), 20/20 VUs, 1674 complete and 0 interrupted iterations\ndefault   [  93% ] 20 VUs  14.0s/15s\n\nrunning (15.0s), 20/20 VUs, 1800 complete and 0 interrupted iterations\ndefault   [ 100% ] 20 VUs  15.0s/15s\n=== Kiln k6 Summary (mode=single, vus=20, duration=15.05s) ===\n  requests:  1821 (120.97 req/s)\n  enqueued:  1821 (120.97 jobs/s)\n  latency:   p50=151.88ms  p95=203.17ms  p99=746.36ms\n  errors:    0 (0.0000%)\nK6_JSON_SUMMARY={\"mode\":\"single\",\"vus\":20,\"duration_s\":15.054,\"batch_size\":1,\"total_requests\":1821,\"requests_per_sec\":120.97,\"total_jobs\":1821,\"jobs_per_sec\":120.97,\"latency_ms\":{\"p50\":151.88,\"p95\":203.17,\"p99\":746.36},\"errors\":0,\"error_rate_pct\":0}\n\nrunning (15.1s), 00/20 VUs, 1821 complete and 0 interrupted iterations\ndefault ✓ [ 100% ] 20 VUs  15s",
+      "summary": {
+        "batch_size": 1,
+        "duration_s": 15.054,
+        "error_rate_pct": 0,
+        "errors": 0,
+        "jobs_per_sec": 120.97,
+        "latency_ms": {
+          "p50": 151.88,
+          "p95": 203.17,
+          "p99": 746.36
+        },
+        "mode": "single",
+        "requests_per_sec": 120.97,
+        "total_jobs": 1821,
+        "total_requests": 1821,
+        "vus": 20
+      }
+    },
+    "status": "ran"
+  },
+  "params": {
+    "batch_concurrency": 10,
+    "batch_count": 200,
+    "batch_size": 50,
+    "k6_duration_s": 15,
+    "pickup_jobs": 40,
+    "scale_concurrency": 8,
+    "scale_jobs": 1200,
+    "single_concurrency": 20,
+    "single_total": 2000
+  },
+  "workload_a": {
+    "batch": {
+      "batch_size": 50,
+      "concurrency": 10,
+      "duration_s": 2.556,
+      "errors": 0,
+      "jobs": 10000,
+      "jobs_per_sec": 3911.94,
+      "latency_ms": {
+        "max": 214.3,
+        "min": 60.81,
+        "p50": 119.67,
+        "p95": 174.19,
+        "p99": 192.4
+      },
+      "requests": 200,
+      "requests_per_sec": 78.24
+    },
+    "single": {
+      "concurrency": 20,
+      "duration_s": 15.56,
+      "errors": 0,
+      "jobs": 2000,
+      "jobs_per_sec": 128.53,
+      "latency_ms": {
+        "max": 1570.13,
+        "min": 26.55,
+        "p50": 147.51,
+        "p95": 190.26,
+        "p99": 366.79
+      },
+      "requests": 2000,
+      "requests_per_sec": 128.53
+    }
+  },
+  "workload_b": [
+    {
+      "claim_to_complete_ms": {
+        "p50": 217.45,
+        "p95": 310.58,
+        "p99": 390.49
+      },
+      "concurrency_per_worker": 8,
+      "drain_s": 68.947,
+      "jobs_per_sec": 17.4,
+      "parallel_efficiency_pct": 100.0,
+      "speedup": 1.0,
+      "total_jobs": 1200,
+      "workers": 1
+    },
+    {
+      "claim_to_complete_ms": {
+        "p50": 405.39,
+        "p95": 599.63,
+        "p99": 673.98
+      },
+      "concurrency_per_worker": 8,
+      "drain_s": 68.37,
+      "jobs_per_sec": 17.55,
+      "parallel_efficiency_pct": 50.4,
+      "speedup": 1.01,
+      "total_jobs": 1200,
+      "workers": 2
+    },
+    {
+      "claim_to_complete_ms": {
+        "p50": 821.8,
+        "p95": 1165.82,
+        "p99": 1519.71
+      },
+      "concurrency_per_worker": 8,
+      "drain_s": 71.437,
+      "jobs_per_sec": 16.8,
+      "parallel_efficiency_pct": 24.1,
+      "speedup": 0.97,
+      "total_jobs": 1200,
+      "workers": 4
+    }
+  ],
+  "workload_c": {
+    "polling_fallback": {
+      "enqueue_to_claim_ms": {
+        "max": 1513.06,
+        "min": 0.04,
+        "p50": 1503.28,
+        "p95": 1510.67,
+        "p99": 1512.2
+      },
+      "enqueue_to_complete_ms": {
+        "max": 1618.04,
+        "min": 88.3,
+        "p50": 1595.78,
+        "p95": 1603.15,
+        "p99": 1613.02
+      },
+      "jobs": 40,
+      "mode": "polling_fallback"
+    },
+    "redis_wakeup": {
+      "enqueue_to_claim_ms": {
+        "max": 1013.63,
+        "min": 0.05,
+        "p50": 9.91,
+        "p95": 1012.4,
+        "p99": 1013.26
+      },
+      "enqueue_to_complete_ms": {
+        "max": 1132.92,
+        "min": 90.29,
+        "p50": 106.88,
+        "p95": 1130.0,
+        "p99": 1132.52
+      },
+      "jobs": 40,
+      "mode": "redis_wakeup"
+    }
+  }
+}

@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kiln.configMapName" . }}
+  labels:
+    {{- include "kiln.labels" . | nindent 4 }}
+data:
+  KILN_LOG_JSON: {{ .Values.config.logJson | quote }}
+  KILN_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  KILN_DB_POOL_MIN: {{ .Values.config.dbPoolMin | quote }}
+  KILN_DB_POOL_MAX: {{ .Values.config.dbPoolMax | quote }}
+  KILN_DB_STATEMENT_CACHE_SIZE: {{ .Values.config.dbStatementCacheSize | quote }}
+  KILN_MAX_PAYLOAD_BYTES: {{ .Values.config.maxPayloadBytes | quote }}
+  KILN_GRPC_HOST: "0.0.0.0"
+  KILN_GRPC_PORT: {{ .Values.dispatch.service.port | quote }}
+  KILN_DEFAULT_LEASE_S: {{ .Values.config.defaultLeaseS | quote }}
+  KILN_CLAIM_POLL_INTERVAL_S: {{ .Values.config.claimPollIntervalS | quote }}
+  KILN_CLAIM_MAX_WAIT_MS: {{ .Values.config.claimMaxWaitMs | quote }}
+  KILN_REAPER_INTERVAL_S: {{ .Values.config.reaperIntervalS | quote }}
+  KILN_REAPER_BATCH_SIZE: {{ .Values.config.reaperBatchSize | quote }}
+  KILN_PROMOTE_INTERVAL_S: {{ .Values.config.promoteIntervalS | quote }}
+  KILN_PROMOTE_BATCH_SIZE: {{ .Values.config.promoteBatchSize | quote }}
+  KILN_PRIORITY_AGING_MINUTES: {{ .Values.config.priorityAgingMinutes | quote }}
+  KILN_CRON_INTERVAL_S: {{ .Values.config.cronIntervalS | quote }}
+  KILN_CRON_BATCH_SIZE: {{ .Values.config.cronBatchSize | quote }}
+  KILN_DAG_ADVANCE_INTERVAL_S: {{ .Values.config.dagAdvanceIntervalS | quote }}
+  KILN_DAG_ADVANCE_BATCH_SIZE: {{ .Values.config.dagAdvanceBatchSize | quote }}
+  KILN_LEADER_LOCK_KEY: {{ .Values.config.leaderLockKey | quote }}
+  KILN_LEADER_RETRY_INTERVAL_S: {{ .Values.config.leaderRetryIntervalS | quote }}
+  KILN_IDEM_CLEANUP_INTERVAL_S: {{ .Values.config.idemCleanupIntervalS | quote }}
+  KILN_IDEM_RETENTION_DAYS: {{ .Values.config.idemRetentionDays | quote }}
+  KILN_IDEM_CLEANUP_BATCH_SIZE: {{ .Values.config.idemCleanupBatchSize | quote }}
+  KILN_AUTH_CACHE_TTL_S: {{ .Values.config.authCacheTtlS | quote }}
+  KILN_AUTH_CACHE_MAX_SIZE: {{ .Values.config.authCacheMaxSize | quote }}
+  KILN_API_KEY_TOUCH_INTERVAL_S: {{ .Values.config.apiKeyTouchIntervalS | quote }}
+  KILN_RATE_LIMIT_ENABLED: {{ .Values.config.rateLimitEnabled | quote }}
+  KILN_RATE_LIMIT_LOCAL_FALLBACK: {{ .Values.config.rateLimitLocalFallback | quote }}
+  KILN_METRICS_ENABLED: {{ .Values.config.metricsEnabled | quote }}
+  KILN_METRICS_PORT_DISPATCH: {{ .Values.config.metricsPortDispatch | quote }}
+  KILN_METRICS_PORT_SCHEDULER: {{ .Values.config.metricsPortScheduler | quote }}
+  KILN_EVENT_LOOP_LAG_INTERVAL_S: {{ .Values.config.eventLoopLagIntervalS | quote }}
+  KILN_OTEL_ENABLED: {{ .Values.config.otelEnabled | quote }}
+  KILN_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.config.otelExporterOtlpEndpoint | quote }}
+  KILN_OTEL_SERVICE_NAME: {{ .Values.config.otelServiceName | quote }}

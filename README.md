@@ -1,113 +1,112 @@
 # Kiln
 
-Distributed job queue and DAG workflow engine in Python 3.12 on PostgreSQL 16.
+Multi-tenant distributed job queue and conditional DAG workflow engine in Python 3.12 on PostgreSQL 16 and Redis 7.
 
-Stage 4 is complete: multi-tenant RBAC truth table (`ADMIN`, `DEVELOPER`, `VIEWER`, `BOOTSTRAP`) with cross-tenant `404` isolation and CI static `org_id` SQL verification, SHA-256 `VerifiedKeyCache` with immediate revocation eviction, Redis Lua atomic token-bucket rate limiting with local graceful degradation, per-org resource quotas (`429 quota-exceeded`) and `usage_daily` rollups, metadata-safe cursor-paginated `audit_logs`, structured redacting JSON logs, low-cardinality Prometheus metrics (`/metrics`, dispatch `:9101`, scheduler `:9102`) + asyncio event-loop lag monitor, W3C OpenTelemetry trace propagation through `jobs.payload_meta`, 4 provisioned Grafana dashboards + 10 alert rules, and `kiln-sdk` TestPyPI packaging prep.
+## System Overview
 
-## Architecture
+- **Storage & Schema:** `12` PostgreSQL 16 tables across `5` plain-SQL Alembic migrations (`0001_stage0`..`0005_stage4`), `86` raw `.sql` files in `kiln/store/sql/` (`77` tenant-scoped + `9` allowlisted system/lock/org queries enforced by `scripts/check_org_id_scoping.py`), zero ORM usage (`TID251`).
+- **Control Plane (`kiln-api`, `:8000`):** FastAPI + `OrjsonResponse` (`uvicorn`) exposing `27` OpenAPI paths (`24` `/v1/*` + `/healthz`, `/readyz`, `/metrics`; `35` HTTP operations) with RFC 9457 errors, Argon2id (`asyncio.to_thread`) + SHA-256 `VerifiedKeyCache`, Redis Lua token-bucket rate limiting, per-org quotas, `usage_daily`, and `audit_logs`.
+- **Execution Plane (`kiln-dispatch`, `:50051`, metrics `:9101`):** Async `grpc.aio` server (`6` RPCs: `Register`, `Claim`, bidirectional `Heartbeat`, `Complete`, `Fail`, `AckCancel`) with UUIDv7 `current_attempt_id` fencing, best-effort Redis `WakeupBus`, and inline DAG advancement (`< 50` children).
+- **Scheduler HA (`kiln-scheduler`, metrics `:9102`):** PostgreSQL session advisory-lock leader election running lease reaping, due-job promotion, DST-aware cron scheduling (`fire_once`/`skip`), deferred DAG sweeps (`>= 50` children), and 7-day idempotency cleanup.
+- **SDK & CLI:** Standalone [`kiln-sdk`](sdk/README.md) (`v0.3.0`, vendored protobuf stubs under `sdk/kiln_sdk/_proto/`) with `Client` (`enqueue`, `enqueue_batch`, workflows, crons), `Worker` (monotonic deadlines, `Permanent`, `Retry`, `AckCancel`), and [`kilnctl`](kiln/cli/main.py).
+- **Observability & K8s:** `4` provisioned Grafana dashboards, `10` Prometheus alert rules, W3C `traceparent` propagation via `jobs.payload_meta`, non-root multi-stage [Dockerfile](Dockerfile) (`UID 10001`), and Helm chart ([deploy/k8s/README.md](deploy/k8s/README.md)).
+- **Test Verification:** `160` unit, integration, and chaos tests passing with `0` warnings and `> 100 ms` asyncio event-loop blocking detection enabled.
 
-- **`kiln-api`** (`:8000`): FastAPI control plane for org provisioning, Bearer API key lifecycle & auth caching (`Argon2id` offloaded off-loop), Redis Lua rate limits, quotas, usage/audit inspection (`/v1/api-keys`, `/v1/org/usage`, `/v1/org/quotas`, `/v1/audit-logs`), jobs, queues, DLQ, workers, DAG workflows (`/v1/workflows`), admin crons (`/v1/crons`), and Prometheus `/metrics`.
-- **`kiln-dispatch`** (`:50051`, metrics `:9101`): Async gRPC Dispatcher (`proto/kiln/v1/dispatcher.proto`) handling `Register`, `Claim` (queue pause, `max_concurrency`, optional priority aging), bidirectional streaming `Heartbeat`, `Complete`, `Fail`, and `AckCancel`, plus inline DAG advancement (`< 50` children) and OTel server instrumentation.
-- **`kiln-scheduler`** (metrics `:9102`): High-availability background maintenance process elected via PostgreSQL session advisory locks, running concurrent `reap_expired_leases`, `promote_due_jobs`, `fire_due_crons`, `advance_pending_workflows` (`>= 50` children), and `cleanup_expired_idempotency_keys` (`> 7` days) loops with post-commit Redis wake-ups.
-- **`kiln-sdk`** (`sdk/kiln_sdk/`, v0.3.0): Lightweight async Python `Worker` & HTTP `Client` with concurrency bounding (`asyncio.Semaphore`), monotonic local deadlines, cooperative cancellation (`AckCancel`), `Permanent`/`Retry` exceptions, automatic heartbeat streaming, graceful draining, and optional OTel context propagation. See [sdk/README.md](sdk/README.md).
-- **`kilnctl`** (`kiln/cli/`, v0.1): Typer CLI for managing jobs, DLQ entries, queues, workers, DAG workflows (`wf`), and crons (`crons`).
+## Measured Performance Baseline (Single-Host)
 
-## Prerequisites
+Captured via [`benchmarks/bench_kiln.py`](benchmarks/bench_kiln.py) and Docker `grafana/k6` on a single laptop host (`AMD Ryzen 7 7435HS`, `15.82 GB` RAM, Windows 11, PostgreSQL 16 + Redis 7 in Docker). Treat these as reproducible local baselines, not cluster ceilings (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):
 
-- Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
-- Docker & Docker Compose
-- GNU `make`
+| Workload | Configuration | Measured Throughput | Latency (p50 / p95 / p99) | Notes |
+| --- | --- | --- | --- | --- |
+| API Single Enqueue | Python `httpx`, `c=20`, `2,000` jobs | **128.53 jobs/s** | `147.51 / 190.26 / 366.79 ms` | `0` errors |
+| API Batch Enqueue (`50`) | Python `httpx`, `c=10`, `10,000` jobs | **3,911.94 jobs/s** | `119.67 / 174.19 / 192.40 ms` | `0` errors (`k6`: **3,488.32 jobs/s**) |
+| Redis Wake-Up Pickup | `40` sequential jobs, `1` worker | — | **9.91 ms** claim p50 (`106.88 ms` E2E p50) | p95 `1,012.40 ms` (pub/sub miss window fallback) |
+| Polling Fallback Pickup | `40` sequential jobs, unreachable Redis | — | **1,503.28 ms** claim p50 | `1.0s` poll + connect timeout bound |
+| Worker Scaling (`1 / 2 / 4`) | `1,200` no-op jobs/run, `c=8`/worker | **17.40 / 17.55 / 16.80 jobs/s** | claim-to-complete p50 `217 / 405 / 822 ms` | Single-org `usage_daily` row-lock & DB commit ceiling |
+| Incremental DAG Reads | `1,000`-step mesh (`EXPLAIN ANALYZE`) | **0.556 ms** combined SQL read | vs. **2.059 ms** full-workflow scan | `1,000`-step DAG test `115.188s -> 100.594s` ([`docs/EXPLAIN_PLANS.md`](docs/EXPLAIN_PLANS.md)) |
 
 ## Quick Start
 
-1. Create a local environment file from the template:
+```bash
+cp .env.example .env                    # PowerShell: Copy-Item .env.example .env
+make install
+make proto                              # compiles protobuf stubs + syncs sdk/kiln_sdk/_proto/
+make up                                 # Postgres 16, Redis 7, OTel, Prometheus, Grafana (:3000)
+make migrate                            # applies 0001_stage0 .. 0005_stage4
 
-   ```bash
-   cp .env.example .env
-   ```
+# Start services in separate terminals:
+make run                                # REST API on :8000
+make run-dispatch                       # gRPC Dispatcher on :50051 (metrics :9101)
+make run-scheduler                      # HA Scheduler (metrics :9102)
+```
 
-   *(On Windows PowerShell: `Copy-Item .env.example .env`)*
+Verify locally:
 
-2. Install Python dependencies into `.venv`:
+```bash
+uv run --no-sync python scripts/check_org_id_scoping.py
+make lint
+make test
+make helm-lint
+```
 
-   ```bash
-   make install
-   ```
-
-3. Generate protobuf / gRPC stubs into `kiln/v1/`:
-
-   ```bash
-   make proto
-   ```
-
-4. Start the local infrastructure stack (PostgreSQL 16, Redis 7, OpenTelemetry Collector, Prometheus with alert rules, Grafana with 4 provisioned Kiln dashboards on `:3000`):
-
-   ```bash
-   make up
-   ```
-
-5. Apply database migrations (`0001_stage0` through `0005_stage4`):
-
-   ```bash
-   make migrate
-   ```
-
-6. Run the control plane, gRPC dispatcher, and scheduler (in separate terminals):
-
-   ```bash
-   make run
-   make run-dispatch
-   make run-scheduler
-   ```
-
-7. Run SQL isolation checks, linting, strict type-checking, SDK wheel build, and the full test suite:
-
-   ```bash
-   uv run --no-sync python scripts/check_org_id_scoping.py
-   make lint
-   make build-sdk
-   make test
-   ```
-
-## Security, RBAC & Observability
-
-- **RBAC & Tenant Isolation Matrix:** [docs/RBAC.md](docs/RBAC.md)
-- **Grafana (`http://localhost:3000`, `admin`/`admin`):** Provisions 4 dashboards under folder `Kiln` (`Kiln Overview & SLOs`, `Kiln Dispatcher gRPC & Execution`, `Kiln Scheduler HA & Sweeps`, `Kiln Runtime & Redis Resilience`).
-- **Prometheus (`http://localhost:9090`):** Scrapes `kiln-api` (`:8000/metrics`), `kiln-dispatch` (`:9101/metrics`), `kiln-scheduler` (`:9102/metrics`), and `otel-collector` (`:8889`), and evaluates rules in `deploy/compose/prometheus/alerts.yml`.
-
-## `kilnctl` CLI Examples
+### `kilnctl` CLI & `kiln-sdk` Examples
 
 ```bash
 export KILN_API_KEY="kiln_<prefix>_<secret>"
 
 uv run kilnctl queues create emails --max-concurrency 16 --retry-base-s 2 --retry-cap-s 600
 uv run kilnctl jobs enqueue emails '{"to":"user@example.com"}' --idempotency-key welcome-1
-uv run kilnctl jobs list --queue emails --status pending
-uv run kilnctl queues pause emails
-uv run kilnctl queues resume emails
-uv run kilnctl dlq list --queue emails
-uv run kilnctl dlq retry <job_id>
-uv run kilnctl workers ls --json
-
-# DAG workflows
 uv run kilnctl wf submit workflow.json
 uv run kilnctl wf get <workflow_id> --watch
-uv run kilnctl wf ls --status running
-uv run kilnctl wf cancel <workflow_id>
-
-# Admin cron schedules
 uv run kilnctl crons create nightly-etl etl "0 2 * * *" '{"full":true}' --timezone Asia/Kolkata
-uv run kilnctl crons ls --enabled
-uv run kilnctl crons pause <cron_id>
-uv run kilnctl crons resume <cron_id>
-uv run kilnctl crons delete <cron_id>
 ```
 
-## Architecture Decisions
+```python
+import asyncio
+from kiln_sdk import ClaimedJob, Client, JobContext, Permanent, Retry, Worker
 
-- [ADR-001: Python 3.12 + Raw `asyncpg` SQL Without an ORM](docs/adr/ADR-001-python-asyncpg-no-orm.md)
-- [ADR-004: Lease-Based Execution and Fencing Tokens](docs/adr/ADR-004-leases-and-fencing-tokens.md)
-- [ADR-005: At-Least-Once Delivery, Retries, Idempotency, and DLQ](docs/adr/ADR-005-at-least-once-retries-idempotency-dlq.md)
-- [ADR-006: Advisory-Lock Leader Election for Scheduler Failover](docs/adr/ADR-006-advisory-lock-leader-election.md)
-- [ADR-007: Inline vs. Scheduler DAG Workflow Advancement](docs/adr/ADR-007-dag-advancement-inline-vs-scheduler.md)
-- [ADR-008: Multi-Tenancy Isolation, Rate Limits, and Observability](docs/adr/ADR-008-multitenancy-rate-limits-observability.md)
+async def demo() -> None:
+    async with Client("http://localhost:8000", "kiln_...") as client:
+        batch = await client.enqueue_batch([{"queue": "emails", "payload": {"to": "a@b.com"}}])
+        wf = await client.submit_workflow({"name": "pipe", "steps": [{"key": "a", "queue": "emails"}]})
+        print(batch["enqueued_count"], wf["id"])
+
+worker = Worker(addr="127.0.0.1:50051", api_key="kiln_...", queues=["emails"], concurrency=16)
+
+@worker.handle("emails")
+async def handle(ctx: JobContext, job: ClaimedJob) -> dict[str, str]:
+    if "to" not in job.payload:
+        raise Permanent("missing recipient")
+    if job.payload.get("throttle"):
+        raise Retry("rate limited upstream", after=5)
+    return {"sent": str(job.payload["to"])}
+```
+
+## Documentation Index
+
+- **Guides & Contracts:**
+  - [System Architecture & Schema Map](docs/ARCHITECTURE.md)
+  - [Behavioral Semantics & Delivery Guarantees](docs/SEMANTICS.md)
+  - [RBAC & Multi-Tenant Truth Table](docs/RBAC.md)
+  - [Comparison: Kiln vs. Celery, Temporal, RQ/Dramatiq/arq, Airflow](docs/COMPARISON.md)
+  - [Benchmarks & Single-Host Baseline Report](docs/BENCHMARKS.md) (`benchmarks/README.md`: [benchmarks/README.md](benchmarks/README.md))
+  - [PostgreSQL `EXPLAIN (ANALYZE, BUFFERS)` Hot-Path Plans](docs/EXPLAIN_PLANS.md)
+  - [Kubernetes & Helm Deployment Guide](deploy/k8s/README.md)
+  - [Python SDK Guide](sdk/README.md)
+  - [Portfolio Pack (Demo Script, Blog Outline, OSS PR Checklist)](docs/PORTFOLIO_PACK.md)
+  - [Changelog (`v1.0.0`)](CHANGELOG.md) & [Release Checklist](docs/RELEASE_CHECKLIST.md)
+- **Architecture Decision Records (`ADR-001` – `ADR-008`):**
+  - [ADR-001: Python 3.12 + Raw `asyncpg` SQL Without an ORM](docs/adr/ADR-001-python-asyncpg-no-orm.md)
+  - [ADR-002: Raw SQL Files in `kiln/store/sql/` and Plain-SQL Alembic Migrations](docs/adr/ADR-002-raw-sql-asyncpg-and-plain-migrations.md)
+  - [ADR-003: Dual Control/Data Plane (FastAPI REST + `grpc.aio`) and Best-Effort Redis Wake-Up Bus](docs/adr/ADR-003-dual-plane-rest-grpc-and-wakeup-bus.md)
+  - [ADR-004: Lease-Based Execution and Fencing Tokens](docs/adr/ADR-004-leases-and-fencing-tokens.md)
+  - [ADR-005: At-Least-Once Delivery, Retries, Idempotency, and DLQ](docs/adr/ADR-005-at-least-once-retries-idempotency-dlq.md)
+  - [ADR-006: Advisory-Lock Leader Election for Scheduler Failover](docs/adr/ADR-006-advisory-lock-leader-election.md)
+  - [ADR-007: Inline vs. Scheduler DAG Workflow Advancement](docs/adr/ADR-007-dag-advancement-inline-vs-scheduler.md)
+  - [ADR-008: Multi-Tenancy Isolation, Rate Limits, and Observability](docs/adr/ADR-008-multitenancy-rate-limits-observability.md)
+
+## Current Limitations & Release Status
+
+- **`kiln-sdk` publishing:** `kiln_sdk-0.3.0-py3-none-any.whl` is built and standalone-verified locally with vendored `_proto/` stubs; TestPyPI upload and release tagging (`v1.0.0`) remain pending (see [Changelog](CHANGELOG.md) and [Release Checklist](docs/RELEASE_CHECKLIST.md)). Until published, [`kiln/cli/__init__.py`](kiln/cli/__init__.py) adds the repo's `sdk/` directory onto `sys.path`.
+- **Single-host benchmark caveats:** Concurrent worker completions contend on `(org_id, day)` rows in `usage_daily` on a single Postgres instance (`docs/BENCHMARKS.md`).
+- **Transport defaults:** Local Quickstart uses plaintext HTTP (`:8000`) and insecure gRPC (`:50051`); production clusters should terminate TLS via Ingress / mTLS or L7 mesh ([`deploy/k8s/README.md`](deploy/k8s/README.md)).

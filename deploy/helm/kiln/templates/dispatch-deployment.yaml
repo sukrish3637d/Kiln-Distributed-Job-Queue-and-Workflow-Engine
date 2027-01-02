@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kiln.fullname" . }}-dispatch
+  labels:
+    {{- include "kiln.componentLabels" (dict "root" . "component" "dispatch") | nindent 4 }}
+spec:
+  {{- if not .Values.dispatch.hpa.enabled }}
+  replicas: {{ .Values.dispatch.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "kiln.componentSelectorLabels" (dict "root" . "component" "dispatch") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kiln.componentSelectorLabels" (dict "root" . "component" "dispatch") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "kiln.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.dispatch.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: dispatch
+          image: {{ include "kiln.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "kiln.dispatch.server"]
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.dispatch.service.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.dispatch.service.metricsPort }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "kiln.configMapName" . }}
+          env:
+            - name: KILN_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kiln.secretName" . }}
+                  key: database-url
+            - name: KILN_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kiln.secretName" . }}
+                  key: redis-url
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.dispatch.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "kiln.tmpVolumeMount" . | nindent 12 }}
+      volumes:
+        {{- include "kiln.tmpVolume" . | nindent 8 }}
+      {{- with .Values.dispatch.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.dispatch.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.dispatch.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.dispatch.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,7 +1,9 @@
+from collections import Counter
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
+import asyncpg
 import orjson
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 
@@ -9,6 +11,7 @@ from kiln.api.deps import (
     enforce_job_quotas,
     get_audit_repo,
     get_job_repo,
+    get_pool,
     get_settings,
     get_usage_repo,
     get_wakeup,
@@ -17,6 +20,9 @@ from kiln.api.deps import (
 from kiln.api.errors import ProblemDetailError
 from kiln.api.pagination import decode_cursor, encode_cursor
 from kiln.api.schemas import (
+    BatchEnqueueItemResponse,
+    BatchEnqueueRequest,
+    BatchEnqueueResponse,
     ClaimJobsRequest,
     ClaimJobsResponse,
     EnqueueJobRequest,
@@ -35,10 +41,11 @@ from kiln.observability.tracing import inject_trace_meta
 from kiln.queue.state import JobStatus
 from kiln.queue.wakeup import WakeupBus
 from kiln.store.repo_audit import AuditRepository
-from kiln.store.repo_jobs import JobRepository
-from kiln.store.repo_usage import UsageRepository
+from kiln.store.repo_jobs import BatchJobItem, JobRepository
+from kiln.store.repo_usage import UsageRepository, increment_usage_daily
 
 router = APIRouter(tags=["jobs"])
+_MAX_BATCH_BYTES = 10 * 1024 * 1024
 
 
 @router.post(
@@ -182,6 +189,133 @@ async def claim_jobs(
         wait_s = max(0.0, (job.updated_at - job.run_at).total_seconds())
         JOB_WAIT_SECONDS.labels(queue=job.queue).observe(wait_s)
     return ClaimJobsResponse(jobs=jobs)
+
+
+@router.post(
+    "/v1/jobs:batch",
+    status_code=status.HTTP_201_CREATED,
+    response_model=BatchEnqueueResponse,
+)
+async def enqueue_jobs_batch(
+    request: Request,
+    body: BatchEnqueueRequest,
+    response: Response,
+    auth: Annotated[AuthContext, Depends(require_roles(Role.ADMIN, Role.DEVELOPER))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    pool: Annotated[asyncpg.Pool, Depends(get_pool)],
+    job_repo: Annotated[JobRepository, Depends(get_job_repo)],
+    usage_repo: Annotated[UsageRepository, Depends(get_usage_repo)],
+    audit_repo: Annotated[AuditRepository, Depends(get_audit_repo)],
+    wakeup: Annotated[WakeupBus | None, Depends(get_wakeup)],
+) -> BatchEnqueueResponse:
+    """Bulk-enqueue up to 500 jobs atomically, deduplicating idempotency keys."""
+    total_payload_bytes = 0
+    for idx, item in enumerate(body.jobs):
+        item_bytes = len(orjson.dumps(item.payload))
+        if item_bytes > settings.max_payload_bytes:
+            raise ProblemDetailError(
+                status_code=413,
+                title="Payload Too Large",
+                detail=(
+                    f"Batch item {idx} payload size ({item_bytes} bytes) exceeds "
+                    f"limit of {settings.max_payload_bytes} bytes."
+                ),
+            )
+        total_payload_bytes += item_bytes
+
+    raw_body_bytes = len(await request.body())
+    if total_payload_bytes > _MAX_BATCH_BYTES or raw_body_bytes > _MAX_BATCH_BYTES:
+        raise ProblemDetailError(
+            status_code=413,
+            title="Payload Too Large",
+            detail=f"Batch serialized size exceeds limit of {_MAX_BATCH_BYTES} bytes.",
+        )
+
+    unique_keys = list(
+        dict.fromkeys(
+            item.idempotency_key for item in body.jobs if item.idempotency_key is not None
+        )
+    )
+    existing_by_key = (
+        await job_repo.get_jobs_by_idempotency_keys(auth.org_id, unique_keys)
+        if unique_keys
+        else {}
+    )
+    new_count = sum(1 for key in unique_keys if key not in existing_by_key) + sum(
+        1 for item in body.jobs if item.idempotency_key is None
+    )
+    if new_count > 0:
+        await enforce_job_quotas(request, auth.org_id, usage_repo, count=new_count)
+
+    batch_items = [
+        BatchJobItem(
+            queue=item.queue,
+            payload=item.payload,
+            priority=item.priority,
+            idempotency_key=item.idempotency_key,
+            run_at=item.run_at,
+            max_attempts=item.max_attempts,
+            timeout_s=item.timeout_s,
+            payload_meta=inject_trace_meta(item.payload_meta),
+            retry_base_s=item.retry_base_s,
+            retry_cap_s=item.retry_cap_s,
+        )
+        for item in body.jobs
+    ]
+
+    async with pool.acquire() as conn, conn.transaction():
+        results = await job_repo.enqueue_jobs_batch(
+            org_id=auth.org_id,
+            items=batch_items,
+            conn=conn,
+        )
+        enqueued_count = sum(1 for res in results if not res.replayed)
+        replayed_count = len(results) - enqueued_count
+        if enqueued_count > 0:
+            await increment_usage_daily(conn, auth.org_id, jobs_enqueued=enqueued_count)
+        await audit_repo.record(
+            org_id=auth.org_id,
+            actor_key_id=auth.key_id,
+            actor_role=auth.role.value,
+            action="job.batch_enqueued",
+            resource_type="job_batch",
+            resource_id=None,
+            metadata={
+                "requested": len(body.jobs),
+                "enqueued": enqueued_count,
+                "replayed": replayed_count,
+            },
+            conn=conn,
+        )
+
+    metric_counts = Counter(
+        (res.job.queue, "true" if res.replayed else "false") for res in results
+    )
+    for (queue_name, replayed_flag), count in metric_counts.items():
+        JOBS_ENQUEUED_TOTAL.labels(queue=queue_name, replayed=replayed_flag).inc(count)
+
+    response.status_code = status.HTTP_200_OK if enqueued_count == 0 else status.HTTP_201_CREATED
+
+    if wakeup is not None and enqueued_count > 0:
+        pending_queues = dict.fromkeys(
+            res.job.queue
+            for res in results
+            if not res.replayed and res.job.status == JobStatus.PENDING
+        )
+        for queue_name in pending_queues:
+            await wakeup.publish(auth.org_id, queue_name)
+
+    return BatchEnqueueResponse(
+        items=[
+            BatchEnqueueItemResponse(
+                job=JobResponse.from_record(res.job),
+                replayed=res.replayed,
+            )
+            for res in results
+        ],
+        enqueued_count=enqueued_count,
+        replayed_count=replayed_count,
+    )
 
 
 @router.get(

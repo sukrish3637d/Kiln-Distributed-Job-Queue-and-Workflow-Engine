@@ -1,0 +1,37 @@
+Kiln Helm chart {{ .Chart.Version }} (appVersion {{ .Chart.AppVersion }}) deployed as release "{{ .Release.Name }}".
+
+1. Secret Configuration Checklist:
+   Pods reference Secret "{{ include "kiln.secretName" . }}" for:
+     - database-url          (required by migrate, api, dispatch, scheduler)
+     - redis-url             (required by api, dispatch, scheduler)
+     - bootstrap-token       (required by api POST /v1/orgs)
+     {{- if ne .Values.scheduler.directDatabaseUrlSecretKey "database-url" }}
+     - {{ .Values.scheduler.directDatabaseUrlSecretKey }} (required by scheduler for advisory locks)
+     {{- end }}
+     {{- if .Values.worker.enabled }}
+     - {{ .Values.worker.apiKeySecretKey }} (required by worker Deployment)
+     {{- end }}
+   {{- if and (not .Values.existingSecret) (not .Values.secret.create) }}
+   WARNING: Neither `existingSecret` nor `secret.create=true` was set. Ensure Secret
+   "{{ include "kiln.secretName" . }}" exists in namespace "{{ .Release.Namespace }}" before pods start.
+   {{- end }}
+
+2. PgBouncer vs. Direct PostgreSQL Advisory Locks:
+   - `api` and `dispatch` work cleanly behind PgBouncer transaction pooling with
+     `config.dbStatementCacheSize={{ .Values.config.dbStatementCacheSize }}` (`0` recommended).
+   - `scheduler` acquires PostgreSQL session advisory locks (`pg_try_advisory_lock`)
+     and MUST connect to a direct PostgreSQL endpoint or session-mode pooler (set
+     `scheduler.directDatabaseUrlSecretKey=database-url-direct` when using PgBouncer).
+
+3. gRPC Dispatcher Load Balancing:
+   - Service "{{ include "kiln.fullname" . }}-dispatch" is currently
+     {{- if .Values.dispatch.service.headless }} HEADLESS (`clusterIP: None`){{- else }} ClusterIP{{ end }} on port {{ .Values.dispatch.service.port }}.
+   {{- if .Values.dispatch.service.headless }}
+   - Configure Python workers using `dns:///{{ include "kiln.fullname" . }}-dispatch:{{ .Values.dispatch.service.port }}`
+     with `grpc.lb_policy_name=round_robin`, or deploy an L7 proxy/service mesh
+     (Envoy, Cilium HTTP/2 LB, or Linkerd) and set `dispatch.service.headless=false`.
+   {{- end }}
+
+4. Verify Deployment:
+   kubectl -n {{ .Release.Namespace }} get jobs,deployments,pods -l app.kubernetes.io/instance={{ .Release.Name }}
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kiln.fullname" . }}-api {{ .Values.api.service.port }}:{{ .Values.api.service.port }}
